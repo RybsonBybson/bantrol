@@ -23,9 +23,13 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+type PhoneWindow = Window & { __BANTROL_PHONE__?: string | null };
+
 /**
  * Every window loads the same bundle. The label decides whether we render the
  * dashboard or a phone-control window, so a control window survives reloads.
+ * The device id is also injected by the Rust side, which covers WebView builds
+ * where the label is not available yet when React mounts.
  */
 function Root() {
   let label: string | undefined;
@@ -36,14 +40,43 @@ function Root() {
       label = undefined;
     }
   }
-  if (label && label.startsWith("phone-")) {
-    return <PhoneControlView label={label} />;
+  const injected = (window as PhoneWindow).__BANTROL_PHONE__ ?? null;
+  const fromQuery = new URLSearchParams(window.location.search).get("phone");
+  const deviceId = injected ?? fromQuery;
+  if (deviceId || (label && label.startsWith("phone-"))) {
+    return (
+      <PhoneControlView label={label ?? "phone"} demoDeviceId={deviceId} />
+    );
   }
   return <App />;
 }
 
+class RootBoundary extends React.Component<
+  { children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <div className="flex h-full items-center justify-center bg-background p-6 text-center text-sm font-semibold text-muted-foreground">
+          Nie udało się otworzyć tego okna. Zamknij je i spróbuj ponownie.
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <Root />
+    <RootBoundary>
+      <Root />
+    </RootBoundary>
   </React.StrictMode>,
 );

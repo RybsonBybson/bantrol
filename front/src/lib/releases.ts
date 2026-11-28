@@ -1,6 +1,20 @@
 const REPO = "RybsonBybson/bantrol";
 const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 const API = `https://api.github.com/repos/${REPO}/releases/latest`;
+const STABLE = `https://github.com/${REPO}/releases/latest/download`;
+
+/**
+ * Stable asset names published by the release workflow. Using them means the
+ * download button starts the installer immediately even when the GitHub API is
+ * rate limited or unavailable.
+ */
+const STABLE_FILES: Record<Platform, string | null> = {
+  windows: `${STABLE}/Bantrol-Windows.exe`,
+  macos: `${STABLE}/Bantrol-macOS.dmg`,
+  linux: `${STABLE}/Bantrol-Linux.AppImage`,
+  android: `${STABLE}/Bantrol-Android.apk`,
+  unknown: null,
+};
 
 export type Platform = "windows" | "macos" | "linux" | "android" | "unknown";
 
@@ -84,18 +98,20 @@ function labels(platform: Platform) {
 
 export function fallbackTarget(): DownloadTarget {
   const platform = detectPlatform();
+  const stable = STABLE_FILES[platform];
   return {
     platform,
     ...labels(platform),
-    url: RELEASES_PAGE,
+    url: stable ?? RELEASES_PAGE,
     version: null,
-    fromRelease: false,
+    fromRelease: Boolean(stable),
   };
 }
 
 export async function resolveDownload(): Promise<DownloadTarget> {
   const platform = detectPlatform();
   const fallback = fallbackTarget();
+  const stable = STABLE_FILES[platform];
 
   try {
     const response = await fetch(API, {
@@ -107,16 +123,16 @@ export async function resolveDownload(): Promise<DownloadTarget> {
     const asset = pickAsset(release.assets ?? [], platform);
     const version = release.tag_name?.replace(/^v/i, "") ?? null;
 
-    if (!asset) {
-      return { ...fallback, version };
-    }
+    // Always link straight to a file. The stable name is preferred so a
+    // versioned filename change can never turn the button into a page visit.
+    const url = stable ?? asset?.browser_download_url ?? RELEASES_PAGE;
 
     return {
       platform,
       ...labels(platform),
-      url: asset.browser_download_url,
+      url,
       version,
-      fromRelease: true,
+      fromRelease: Boolean(stable ?? asset),
     };
   } catch {
     return fallback;

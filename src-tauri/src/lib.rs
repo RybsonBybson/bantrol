@@ -190,7 +190,7 @@ fn open_phone_window(
     );
 
     if let Ok(mut controllers) = state.controllers.lock() {
-        controllers.insert(label.clone(), device_id);
+        controllers.insert(label.clone(), device_id.clone());
     }
 
     if let Some(window) = app.get_webview_window(&label) {
@@ -200,16 +200,32 @@ fn open_phone_window(
         return Ok(());
     }
 
+    // The device id travels in an init script as well as the controller map,
+    // so the window still knows which phone it belongs to after a reload and
+    // can never render an empty shell.
+    let script = format!(
+        "window.__BANTROL_PHONE__ = {};",
+        serde_json::Value::String(device_id.clone())
+    );
+
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
-        .title("Bantrol — telefon")
+        .initialization_script(script)
+        .title("Bantrol - telefon")
         .inner_size(420.0, 820.0)
         .min_inner_size(360.0, 620.0)
         .decorations(false)
         .shadow(true)
         .resizable(true)
         .center()
+        .on_page_load(|window, _| {
+            let _ = window.show();
+            let _ = window.set_focus();
+        })
         .build()
-        .map(|_| ())
+        .map(|window| {
+            let _ = window.show();
+            let _ = window.set_focus();
+        })
         .map_err(|error| error.to_string())
 }
 

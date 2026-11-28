@@ -1,11 +1,15 @@
 import { isTauri } from "@/lib/pairing";
 
-const API = "https://api.github.com/repos/RybsonBybson/bantrol/releases/latest";
-const RELEASES = "https://github.com/RybsonBybson/bantrol/releases/latest";
+const REPO = "RybsonBybson/bantrol";
+const API = `https://api.github.com/repos/${REPO}/releases/latest`;
+const RELEASES = `https://github.com/${REPO}/releases/latest`;
+/** Stable asset names published by the release workflow. */
+const STABLE_APK = `https://github.com/${REPO}/releases/latest/download/Bantrol-Android.apk`;
+const VERSION_FILE = `https://github.com/${REPO}/releases/latest/download/android.json`;
 
 export interface MobileUpdate {
   version: string;
-  /** Direct APK download URL (or the release page as a fallback). */
+  /** Direct APK download URL. */
   url: string;
   pageUrl: string;
 }
@@ -32,27 +36,47 @@ interface Release {
   assets?: ReleaseAsset[];
 }
 
+async function versionFromFile(): Promise<string | null> {
+  try {
+    const response = await fetch(VERSION_FILE, { cache: "no-store" });
+    if (!response.ok) return null;
+    const data = (await response.json()) as { version?: string };
+    return data.version?.replace(/^v/i, "") ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function checkMobileUpdate(
   current: string,
 ): Promise<MobileUpdate | null> {
   try {
     const response = await fetch(API, {
       headers: { Accept: "application/vnd.github+json" },
+      cache: "no-store",
     });
-    if (!response.ok) return null;
+    if (!response.ok) throw new Error("api");
 
     const release = (await response.json()) as Release;
     const version = release.tag_name?.replace(/^v/i, "");
     if (!version || compareVersions(version, current) <= 0) return null;
 
-    const apk = release.assets?.find((asset) => /\.apk$/i.test(asset.name));
+    // Prefer the stable asset name so the download URL never depends on the
+    // versioned filename tauri-action happened to produce.
+    const apk = release.assets?.find(
+      (asset) => asset.name === "Bantrol-Android.apk",
+    );
     return {
       version,
-      url: apk?.browser_download_url ?? release.html_url ?? RELEASES,
+      url: apk?.browser_download_url ?? STABLE_APK,
       pageUrl: release.html_url ?? RELEASES,
     };
   } catch {
-    return null;
+    // GitHub's API is rate limited; the tiny version file is a fallback that
+    // still lets the app discover and install a newer build.
+    const version = await versionFromFile();
+    if (!version || compareVersions(version, current) <= 0) return null;
+    return { version, url: STABLE_APK, pageUrl: RELEASES };
   }
 }
 
@@ -69,43 +93,8 @@ export async function openInBrowser(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
-async function readBody(
-  response: Response,
-  onProgress: (percent: number) => void,
-): Promise<Uint8Array> {
-  const total = Number(response.headers.get("content-length") ?? 0);
-  const reader = response.body?.getReader?.();
-
-  if (!reader) {
-    return new Uint8Array(await response.arrayBuffer());
-  }
-
-  const chunks: Uint8Array[] = [];
-  let received = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      received += value.byteLength;
-      if (total > 0) {
-        onProgress(Math.min(99, Math.round((received / total) * 100)));
-      }
-    }
-  }
-
-  const size = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
-}
-
 /**
- * Downloads the new APK into the app cache and launches the system installer.
+ * Streams the APK into the app cache and launches the system installer.
  * The installer is allowed to replace the current app only when both builds
  * use the same signing key, which the release workflow guarantees by shipping
  * a stable debug keystore.
@@ -120,22 +109,38 @@ export async function downloadAndInstall(
   }
 
   try {
-    const { fetch: tauriFetch } = await import("@tauri-apps/plugin-http");
-    const { writeFile, BaseDirectory } = await import("@tauri-apps/plugin-fs");
+    const { download } = await import("@tauri-apps/plugin-upload");
     const { appCacheDir, join } = await import("@tauri-apps/api/path");
+    const { exists, remove } = await import("@tauri-apps/plugin-fs");
     const { invoke } = await import("@tauri-apps/api/core");
 
-    const response = await tauriFetch(update.url, {
-      headers: { Accept: "application/octet-stream" },
-    });
-    if (!response.ok) throw new Error("download-failed");
-
-    const bytes = await readBody(response, onProgress);
-    onProgress(100);
-
     const fileName = `bantrol-${update.version}.apk`;
-    await writeFile(fileName, bytes, { baseDir: BaseDirectory.AppCache });
     const filePath = await join(await appCacheDir(), fileName);
+
+    // A stale partial download would make the installer fail with a confusing
+    // "problem parsing the package" dialog.
+    try {
+      if (await exists(filePath)) await remove(filePath);
+    } catch {
+      // The cache may be unavailable; the download will report the real error.
+    }
+
+    await download(
+      update.url,
+      filePath,
+      ({ progressTotal, total }) => {
+        if (total > 0) {
+          onProgress(Math.min(99, Math.round((progressTotal / total) * 100)));
+        }
+      },
+      new Map([
+        ["Accept", "application/octet-stream"],
+        ["User-Agent", "Bantrol"],
+      ]),
+    );
+
+    if (!(await exists(filePath))) throw new Error("download-failed");
+    onProgress(100);
 
     let allowed = true;
     try {

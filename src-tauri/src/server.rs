@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::net::UdpSocket;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 #[derive(Clone)]
@@ -268,9 +268,27 @@ async fn handle_socket(socket: WebSocket, ctx: Ctx) {
     }
 
     let mut frames = ctx.frames.subscribe();
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(3));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The phone pings every few seconds; silence for longer than this means it
+    // dropped off the network. Detect that in seconds instead of waiting for
+    // the operating system to tear down a dead TCP connection.
+    let mut last_seen = Instant::now();
 
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                if last_seen.elapsed() > Duration::from_secs(10) {
+                    break;
+                }
+                if sender
+                    .send(Message::Text(json!({ "type": "ping" }).to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
             frame = frames.recv() => {
                 match frame {
                     Ok(bytes) => {
@@ -295,7 +313,25 @@ async fn handle_socket(socket: WebSocket, ctx: Ctx) {
             incoming = receiver.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_client_message(&ctx, &device_id, &text).await
+                        last_seen = Instant::now();
+                        let kind = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|value| value["type"].as_str().map(str::to_string));
+                        match kind.as_deref() {
+                            Some("ping") => {
+                                if sender
+                                    .send(Message::Text(
+                                        json!({ "type": "pong" }).to_string().into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Some("pong") => {}
+                            _ => handle_client_message(&ctx, &device_id, &text).await,
+                        }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,

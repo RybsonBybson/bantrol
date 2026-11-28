@@ -169,6 +169,9 @@ export function loadLastComputer(): PairInfo | null {
       name: parsed.name ?? "Komputer",
       deviceId: parsed.deviceId,
       token: parsed.token,
+      mac: parsed.mac,
+      broadcast: parsed.broadcast,
+      wolEnabled: parsed.wolEnabled,
     };
   } catch {
     return null;

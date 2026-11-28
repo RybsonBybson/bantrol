@@ -111,6 +111,36 @@ jobs:
           includeUpdaterJson: true
           args: ${{ matrix.args }}
 
+      # The landing page links to these stable names, so "Pobierz" always
+      # starts the installer directly instead of opening the releases page.
+      - name: Publish stable download name
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="v$VERSION"
+          case "${{ matrix.name }}" in
+            Windows)
+              SRC=$(find src-tauri/target -path '*bundle/nsis/*-setup.exe' | head -n1)
+              DEST="Bantrol-Windows.exe"
+              ;;
+            Linux)
+              SRC=$(find src-tauri/target -path '*bundle/appimage/*.AppImage' | head -n1)
+              DEST="Bantrol-Linux.AppImage"
+              ;;
+            macOS)
+              SRC=$(find src-tauri/target -path '*bundle/dmg/*.dmg' | head -n1)
+              DEST="Bantrol-macOS.dmg"
+              ;;
+          esac
+          if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
+            echo "Missing installer for ${{ matrix.name }}"
+            exit 1
+          fi
+          cp "$SRC" "$DEST"
+          gh release upload "$TAG" "$DEST" --clobber
+
   mobile:
     name: Mobile · Android
     needs: [version, desktop]
@@ -215,12 +245,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v$VERSION"
+          # A tiny version file lets the app check for updates even when the
+          # GitHub API is rate limited.
+          printf '{"version":"%s"}\n' "$VERSION" > android.json
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --title "Bantrol $TAG" \
               --notes "Bantrol — Twój komputer pod ręką." || true
           fi
-          gh release upload "$TAG" Bantrol-Android.apk --clobber
+          gh release upload "$TAG" Bantrol-Android.apk android.json --clobber
 
   web:
     name: Landing page

@@ -162,6 +162,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_upload::init())
         .invoke_handler(tauri::generate_handler![discover_computers, send_wol]);
 
     #[cfg(mobile)]

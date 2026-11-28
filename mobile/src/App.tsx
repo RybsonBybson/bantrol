@@ -5,7 +5,6 @@ import {
   ArrowDown,
   ArrowUp,
   CameraOff,
-  ChevronDown,
   Download,
   Keyboard,
   Loader2,
@@ -18,10 +17,10 @@ import {
   Moon,
   MousePointerClick,
   Play,
-  Plus,
   Power,
   PowerOff,
   QrCode,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   ScanLine,
@@ -32,12 +31,20 @@ import {
 } from "lucide-react";
 
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   RemoteConnection,
   sendPowerAction,
   type ControlMessage,
   type PowerAction,
   type ReadyInfo,
 } from "@/lib/connection";
+import { usePullToRefresh } from "@/lib/use-pull-to-refresh";
 import {
   deviceId,
   deviceKey,
@@ -127,39 +134,6 @@ function useMobileTheme() {
   return { theme, dark, setTheme };
 }
 
-function Select({
-  value,
-  onChange,
-  options,
-  label,
-  className = "",
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  options: Array<{ value: string; label: string }>;
-  label: string;
-  className?: string;
-}) {
-  return (
-    <label className={`relative flex items-center ${className}`}>
-      <span className="sr-only">{label}</span>
-      <select
-        aria-label={label}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        className="h-10 w-full appearance-none rounded-2xl bg-secondary/20 pl-3 pr-8 text-xs font-semibold text-foreground outline-none"
-      >
-        {options.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
-      </select>
-      <ChevronDown className="pointer-events-none absolute right-2.5 size-4 text-muted-foreground" />
-    </label>
-  );
-}
-
 function ThemeToggle({
   theme,
   onChange,
@@ -171,16 +145,21 @@ function ThemeToggle({
 }) {
   return (
     <Select
-      label="Jasność"
       value={theme}
-      onChange={(value) => onChange(value as ThemeMode)}
-      options={[
-        { value: "light", label: "Jasny" },
-        { value: "dark", label: "Ciemny" },
-        { value: "system", label: "System" },
-      ]}
-      className={className}
-    />
+      onValueChange={(value) => onChange(value as ThemeMode)}
+    >
+      <SelectTrigger
+        aria-label="Jasność"
+        className={`h-10 text-xs ${className}`}
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="light">Jasny</SelectItem>
+        <SelectItem value="dark">Ciemny</SelectItem>
+        <SelectItem value="system">System</SelectItem>
+      </SelectContent>
+    </Select>
   );
 }
 
@@ -405,7 +384,8 @@ function ScannerOverlay({
         type="button"
         onClick={onClose}
         aria-label="Zamknij skaner"
-        className="absolute right-4 top-4 flex size-11 items-center justify-center rounded-2xl bg-black/50 text-[#e0fbfc] safe-top"
+        style={{ top: "calc(1rem + var(--safe-top))" }}
+        className="absolute right-4 flex size-11 items-center justify-center rounded-2xl bg-black/50 text-[#e0fbfc]"
       >
         <X className="size-5" />
       </button>
@@ -496,14 +476,12 @@ function PairPanel({
   manualCode,
   onScan,
   onManualCodeChange,
-  onManualSubmit,
 }: {
   scanning: boolean;
   finding: boolean;
   manualCode: string;
   onScan: () => void;
   onManualCodeChange: (value: string) => void;
-  onManualSubmit: () => void;
 }) {
   return (
     <div className="flex flex-col gap-3">
@@ -522,13 +500,7 @@ function PairPanel({
         {scanning ? "Otwieramy aparat…" : "Zeskanuj kod QR"}
       </motion.button>
 
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          onManualSubmit();
-        }}
-        className="rounded-3xl bg-card p-4"
-      >
+      <div className="rounded-3xl bg-card p-4">
         <div className="flex items-center gap-2 text-xs font-semibold text-muted-foreground">
           <Keyboard className="size-3.5" />
           Wpisz kod z komputera
@@ -547,19 +519,19 @@ function PairPanel({
           disabled={finding}
           className="mt-3 h-14 w-full rounded-2xl bg-secondary/20 px-4 text-center text-xl font-bold tracking-[0.5em] tabular-nums outline-none placeholder:tracking-[0.5em] placeholder:text-muted-foreground/50 disabled:opacity-60"
         />
-        <button
-          type="submit"
-          disabled={finding || manualCode.length !== 6}
-          className="mt-3 flex w-full items-center justify-center gap-2 rounded-2xl bg-primary px-4 py-3 text-sm font-bold text-primary-foreground disabled:opacity-40"
-        >
+        <div className="mt-3 flex min-h-5 items-center justify-center gap-2 text-[11px] font-semibold text-muted-foreground">
           {finding ? (
-            <Loader2 className="size-4 animate-spin" />
+            <>
+              <Loader2 className="size-3.5 animate-spin" />
+              Szukamy komputera…
+            </>
+          ) : manualCode.length === 6 ? (
+            "Łączymy…"
           ) : (
-            <Plus className="size-4" />
+            "Połączymy automatycznie po wpisaniu 6 cyfr."
           )}
-          Dodaj komputer
-        </button>
-      </form>
+        </div>
+      </div>
     </div>
   );
 }
@@ -707,6 +679,14 @@ function PowerSheet({
   const [failed, setFailed] = useState<string | null>(null);
   const canWake = Boolean(device.mac && device.wolEnabled);
 
+  // A dangerous action needs a second tap, but the confirmation quietly
+  // expires so the sheet never gets stuck in a half-armed state.
+  useEffect(() => {
+    if (!confirming) return;
+    const timer = window.setTimeout(() => setConfirming(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirming]);
+
   async function wake() {
     setPending(true);
     setFailed(null);
@@ -749,13 +729,13 @@ function PowerSheet({
         exit={reduce ? undefined : { y: 60, opacity: 0 }}
         transition={{ type: "spring", stiffness: 320, damping: 32 }}
         onClick={(event) => event.stopPropagation()}
-        className="w-full max-w-md rounded-3xl bg-card p-4"
+        className="max-h-[88dvh] w-full max-w-md overflow-y-auto rounded-[2rem] bg-card p-5"
       >
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="truncate text-sm font-bold">{device.name}</p>
             <p className="text-[11px] text-muted-foreground">
-              {online ? "Komputer online" : "Zasilanie i wybudzanie"}
+              {online ? "Online" : canWake ? "Możesz go wybudzić" : "Offline"}
             </p>
           </div>
           <button
@@ -768,78 +748,67 @@ function PowerSheet({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void wake()}
-          disabled={!canWake || pending}
-          className={`mt-4 flex w-full items-center justify-center gap-2 rounded-2xl px-4 py-3.5 text-sm font-bold disabled:opacity-45 ${
-            canWake
-              ? "bg-accent text-accent-foreground"
-              : "bg-secondary/20 text-muted-foreground"
-          }`}
-        >
-          <Power className="size-4" />
-          Włącz / Wybudź
-        </button>
-        {!canWake && (
-          <p className="mt-2 text-center text-[11px] text-muted-foreground">
-            Włącz Wake-on-LAN na komputerze, aby budzić go z telefonu.
+        {confirming && (
+          <p className="mt-4 flex items-center justify-center gap-2 rounded-2xl bg-accent/12 px-4 py-2.5 text-xs font-semibold text-accent">
+            <AlertTriangle className="size-4 shrink-0" />
+            {POWER_QUESTION[confirming]}
           </p>
         )}
 
-        {online ? (
-          confirming ? (
-            <div className="mt-3 rounded-2xl bg-destructive/10 p-3">
-              <p className="flex items-center gap-2 text-xs font-semibold">
-                <AlertTriangle className="size-4 text-accent" />
-                {POWER_QUESTION[confirming]}
-              </p>
-              <div className="mt-2.5 flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => void run(confirming)}
-                  disabled={pending}
-                  className="flex-1 rounded-xl bg-accent py-2.5 text-xs font-bold text-accent-foreground disabled:opacity-50"
-                >
-                  Tak, wykonaj
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirming(null)}
-                  className="flex-1 rounded-xl bg-secondary/20 py-2.5 text-xs font-bold"
-                >
-                  Anuluj
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="mt-3 grid grid-cols-2 gap-2">
-              {POWER_ACTIONS.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.action}
-                    type="button"
-                    onClick={() =>
-                      item.confirm ? setConfirming(item.action) : void run(item.action)
-                    }
-                    disabled={pending}
-                    className={`flex items-center gap-2 rounded-2xl px-3 py-3 text-xs font-bold disabled:opacity-50 ${
-                      item.danger
-                        ? "bg-destructive/10 text-accent"
-                        : "bg-secondary/15 text-foreground"
-                    }`}
-                  >
-                    <Icon className="size-4" />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
-          )
-        ) : (
-          <p className="mt-3 rounded-2xl bg-secondary/10 px-4 py-3 text-center text-[11px] text-muted-foreground">
-            Uśpienie i wyłączenie są dostępne, gdy komputer jest online.
+        <div className="mt-4 grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={() => void wake()}
+            disabled={!canWake || pending}
+            className={`flex items-center gap-2 rounded-2xl px-4 py-3.5 text-xs font-bold disabled:opacity-35 ${
+              canWake
+                ? "bg-accent text-accent-foreground"
+                : "bg-secondary/15 text-muted-foreground"
+            }`}
+          >
+            <Power className="size-4" />
+            Wybudź
+          </button>
+          {POWER_ACTIONS.map((item) => {
+            const Icon = item.icon;
+            const armed = confirming === item.action;
+            const disabled = pending || !online;
+            return (
+              <button
+                key={item.action}
+                type="button"
+                onClick={() => {
+                  if (disabled) return;
+                  if (item.confirm && !armed) {
+                    setConfirming(item.action);
+                    return;
+                  }
+                  void run(item.action);
+                }}
+                disabled={disabled}
+                className={`flex items-center gap-2 rounded-2xl px-4 py-3.5 text-xs font-bold disabled:opacity-35 ${
+                  armed
+                    ? "bg-accent text-accent-foreground"
+                    : item.danger
+                      ? "bg-accent/12 text-accent"
+                      : "bg-secondary/15 text-foreground"
+                }`}
+              >
+                <Icon className="size-4" />
+                {armed ? "Potwierdź" : item.label}
+              </button>
+            );
+          })}
+        </div>
+
+        {!canWake && (
+          <p className="mt-3 text-center text-[11px] text-muted-foreground">
+            Włącz Wake-on-LAN w systemie, aby budzić komputer.
+          </p>
+        )}
+        {!online && (
+          <p className="mt-3 text-center text-[11px] text-muted-foreground">
+            Uśpienie i wyłączenie działają, gdy komputer jest online.
           </p>
         )}
 
@@ -857,7 +826,7 @@ function PowerSheet({
         <button
           type="button"
           onClick={onForget}
-          className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-secondary/10 py-2.5 text-xs font-bold text-muted-foreground"
+          className="mt-5 flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-xs font-bold text-muted-foreground"
         >
           <Trash2 className="size-3.5" />
           Usuń komputer
@@ -883,7 +852,6 @@ function HomeScreen({
   onTabChange,
   onScan,
   onManualCodeChange,
-  onManualSubmit,
   onInstallUpdate,
   onConnect,
   onPower,
@@ -891,6 +859,7 @@ function HomeScreen({
   onlineKeys,
   onDismissError,
   onDemo,
+  onRefresh,
 }: {
   tab: HomeTab;
   devices: PairInfo[];
@@ -907,7 +876,6 @@ function HomeScreen({
   onTabChange: (tab: HomeTab) => void;
   onScan: () => void;
   onManualCodeChange: (value: string) => void;
-  onManualSubmit: () => void;
   onInstallUpdate: () => void;
   onConnect: (device: PairInfo) => void;
   onPower: (device: PairInfo, online: boolean) => void;
@@ -915,11 +883,14 @@ function HomeScreen({
   onlineKeys: Set<string>;
   onDismissError: () => void;
   onDemo: () => void;
+  onRefresh: () => Promise<void> | void;
 }) {
   const reduce = useReducedMotion();
+  const { ref, pull, refreshing } = usePullToRefresh(onRefresh);
 
   return (
     <motion.div
+      ref={ref}
       key="home"
       initial={reduce ? undefined : { opacity: 0, y: 12 }}
       animate={reduce ? undefined : { opacity: 1, y: 0 }}
@@ -928,6 +899,22 @@ function HomeScreen({
       className="flex h-full flex-col overflow-y-auto px-5 safe-top safe-bottom"
     >
       <div className="mx-auto flex w-full max-w-lg flex-1 flex-col">
+        {(pull > 0 || refreshing) && (
+          <div
+            className="flex shrink-0 items-center justify-center overflow-hidden"
+            style={{ height: refreshing ? 36 : Math.max(0, pull * 0.6) }}
+          >
+            <RefreshCw
+              className={`size-4 text-muted-foreground ${
+                refreshing ? "animate-spin" : ""
+              }`}
+              style={{
+                opacity: refreshing ? 1 : Math.min(1, pull / 45),
+                transform: refreshing ? undefined : `rotate(${pull * 3}deg)`,
+              }}
+            />
+          </div>
+        )}
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <Logo className="size-9" />
@@ -1010,7 +997,6 @@ function HomeScreen({
                   manualCode={manualCode}
                   onScan={onScan}
                   onManualCodeChange={onManualCodeChange}
-                  onManualSubmit={onManualSubmit}
                 />
               ) : (
                 <DevicesPanel
@@ -1324,15 +1310,21 @@ function RemoteScreen({
 
     if (state.mode === "cursor") {
       const size = displayRef.current;
-      const speed = 1.7;
+      // Zooming magnifies the image, so the same finger travel must cover a
+      // smaller part of the remote screen. This keeps the cursor under the
+      // finger and makes fine positioning much easier.
+      const scale = zoomRef.current > 1.02 ? zoomRef.current : 1;
+      const speed = 1.6;
       const next = {
         x: clamp(
-          cursorRef.current.x + (dx * speed) / Math.max(size.width, 1),
+          cursorRef.current.x +
+            (dx * speed) / Math.max(size.width * scale, 1),
           0,
           1,
         ),
         y: clamp(
-          cursorRef.current.y + (dy * speed) / Math.max(size.height, 1),
+          cursorRef.current.y +
+            (dy * speed) / Math.max(size.height * scale, 1),
           0,
           1,
         ),
@@ -1689,11 +1681,14 @@ export default function App() {
   } | null>(null);
   const connection = useRef(new RemoteConnection());
   const draftRef = useRef("");
+  const autoTried = useRef("");
   const name = useMemo(phoneName, []);
 
   // Latest values for callbacks registered once (control + back button).
   const screenRef = useRef(screen);
   screenRef.current = screen;
+  const computerRef = useRef(computer);
+  computerRef.current = computer;
   const tabRef = useRef(tab);
   tabRef.current = tab;
   const keyboardRef = useRef(showKeyboard);
@@ -1778,17 +1773,20 @@ export default function App() {
     });
   }, [screen, tab, showKeyboard, inputEnabled, ready, devices, computer, name]);
 
-  // While the devices tab is open, ask the local network which saved computers
-  // are switched on, so power actions are only offered for online machines.
+  // Ask the local network which saved computers are switched on. This is also
+  // the refresh action behind pull-to-refresh and app resume.
+  async function refreshOnline() {
+    const found = await discoverComputers();
+    setOnlineKeys(new Set(found.map((item) => `${item.host}:${item.port}`)));
+  }
+
   useEffect(() => {
     if (screen !== "pair" || tab !== "devices" || demo) return;
     let alive = true;
     const check = async () => {
       const found = await discoverComputers();
       if (!alive) return;
-      setOnlineKeys(
-        new Set(found.map((item) => `${item.host}:${item.port}`)),
-      );
+      setOnlineKeys(new Set(found.map((item) => `${item.host}:${item.port}`)));
     };
     void check();
     const timer = window.setInterval(() => void check(), 8000);
@@ -1797,6 +1795,45 @@ export default function App() {
       window.clearInterval(timer);
     };
   }, [screen, tab, demo]);
+
+  // A phone that was in the background may have missed a disconnect. Refresh
+  // the online list and reconnect the remote session as soon as it is visible
+  // again or the network comes back.
+  useEffect(() => {
+    const resume = () => {
+      if (document.visibilityState === "hidden") return;
+      if (screenRef.current === "pair") {
+        void refreshOnline();
+      } else if (
+        screenRef.current === "remote" &&
+        computerRef.current &&
+        !connection.current.connected
+      ) {
+        connect(computerRef.current);
+      }
+    };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("online", resume);
+    window.addEventListener("focus", resume);
+    return () => {
+      document.removeEventListener("visibilitychange", resume);
+      window.removeEventListener("online", resume);
+      window.removeEventListener("focus", resume);
+    };
+  }, []);
+
+  // The six-digit code connects on its own as soon as the last digit arrives.
+  useEffect(() => {
+    if (screen !== "pair" || tab !== "pair") return;
+    if (manualCode.length !== 6) {
+      autoTried.current = "";
+      return;
+    }
+    if (finding || autoTried.current === manualCode) return;
+    autoTried.current = manualCode;
+    (document.activeElement as HTMLElement | null)?.blur();
+    void addFromCode();
+  }, [manualCode, screen, tab, finding]);
 
   async function powerAction(device: PairInfo, action: PowerAction) {
     const connected =
@@ -1824,6 +1861,7 @@ export default function App() {
     const key = deviceKey(merged);
     setDevices(saveDevice(merged));
     setComputer(merged);
+    setOnlineKeys((current) => new Set(current).add(key));
 
     connection.current.connect(merged, name, {
       onReady: (infoReady) => {
@@ -1831,6 +1869,7 @@ export default function App() {
         if (infoReady.wol) setDevices(updateDeviceWol(key, infoReady.wol));
         setReady(infoReady);
         setInputEnabled(infoReady.inputEnabled);
+        setOnlineKeys((current) => new Set(current).add(key));
         setScreen("remote");
       },
       onFrame: (url) => setFrameUrl(url),
@@ -1839,6 +1878,11 @@ export default function App() {
         setScreen("pair");
       },
       onClose: () => {
+        setOnlineKeys((current) => {
+          const next = new Set(current);
+          next.delete(key);
+          return next;
+        });
         setScreen("pair");
         setError("Połączenie zakończone. Wybierz urządzenie i połącz ponownie.");
       },
@@ -1989,20 +2033,14 @@ export default function App() {
 
     setError(null);
     setFinding(true);
+    let connected = false;
     try {
-      let target: PairInfo | null =
-        devices.length > 0 ? devices[devices.length - 1] : null;
+      // Ask the network first: the saved address may be stale after the
+      // computer changed its IP, while discovery always finds the live one.
+      const found = await discoverComputers();
+      let target: PairInfo | null = null;
 
-      // A fresh install has no saved computer, so ask the local network where
-      // Bantrol is running.
-      if (!target) {
-        const found = await discoverComputers();
-        if (!found.length) {
-          setError(
-            "Nie znaleziono komputera w sieci. Sprawdź, czy Bantrol działa na komputerze.",
-          );
-          return;
-        }
+      if (found.length) {
         const pick = found[0];
         target = {
           host: pick.host,
@@ -2010,12 +2048,32 @@ export default function App() {
           code: clean,
           name: pick.name,
         };
+      } else if (devices.length > 0) {
+        const last = devices[devices.length - 1];
+        target = { ...last, code: clean, token: undefined };
       }
 
-      setDevices(saveDevice({ ...target, code: clean, token: undefined }));
+      if (!target) {
+        setError(
+          "Nie znaleziono komputera w sieci. Sprawdź, czy Bantrol działa na komputerze.",
+        );
+        return;
+      }
+
+      setDevices(saveDevice(target));
       setManualCode("");
       setTab("devices");
+      connected = true;
+      connect(target);
+    } catch {
+      setError("Nie udało się połączyć. Spróbuj ponownie.");
     } finally {
+      // A failed attempt should not leave "Łączymy…" on screen or keep the
+      // auto-submit guard stuck on the same code, so clear it for a retry.
+      if (!connected) {
+        autoTried.current = "";
+        setManualCode("");
+      }
       setFinding(false);
     }
   }
@@ -2105,6 +2163,16 @@ export default function App() {
     }
   }
 
+  async function refreshHome() {
+    await Promise.allSettled([
+      refreshOnline(),
+      (async () => {
+        const next = await checkMobileUpdate(appVersion);
+        if (next) setUpdate(next);
+      })(),
+    ]);
+  }
+
   function demoMode() {
     setDemo(true);
     setReady({
@@ -2136,7 +2204,6 @@ export default function App() {
             onTabChange={setTab}
             onScan={scan}
             onManualCodeChange={changeManualCode}
-            onManualSubmit={() => void addFromCode()}
             onInstallUpdate={() => void installUpdate()}
             onConnect={connect}
             onPower={(device, online) => setPowerSheet({ device, online })}
@@ -2144,6 +2211,7 @@ export default function App() {
             onlineKeys={onlineKeys}
             onDismissError={() => setError(null)}
             onDemo={demoMode}
+            onRefresh={refreshHome}
           />
         )}
         {screen === "connecting" && computer && (

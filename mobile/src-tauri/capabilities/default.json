@@ -13,9 +13,18 @@
       "allow": [{ "path": "$APPCACHE/**" }]
     },
     {
+      "identifier": "fs:allow-exists",
+      "allow": [{ "path": "$APPCACHE/**" }]
+    },
+    {
+      "identifier": "fs:allow-remove",
+      "allow": [{ "path": "$APPCACHE/**" }]
+    },
+    {
       "identifier": "http:default",
       "allow": [{ "url": "https://**" }]
     },
+    "upload:default",
     "android-installer:default"
   ]
 }

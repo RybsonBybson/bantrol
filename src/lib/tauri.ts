@@ -29,6 +29,10 @@ export interface WolStatus {
   enabled: boolean;
   mac: string | null;
   broadcast: string | null;
+  adapter?: string | null;
+  kind?: "wifi" | "ethernet" | "other" | string | null;
+  reason?: string | null;
+  fastStartup?: boolean;
 }
 
 export interface ServerStatus {

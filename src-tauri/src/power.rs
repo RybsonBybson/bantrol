@@ -18,7 +18,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WolStatus {
-    /// The adapter was found and its Wake-on-LAN capability could be read.
+    /// A physical adapter with a MAC address was found.
     pub supported: bool,
     /// Wake on Magic Packet is turned on for the adapter.
     pub enabled: bool,
@@ -26,6 +26,16 @@ pub struct WolStatus {
     pub mac: Option<String>,
     /// The subnet broadcast address used to reach the whole local network.
     pub broadcast: Option<String>,
+    /// Friendly adapter name, e.g. "Wi-Fi" or "Ethernet".
+    pub adapter: Option<String>,
+    /// "wifi", "ethernet" or "other".
+    pub kind: Option<String>,
+    /// Why waking is unavailable: "no-adapter", "disabled", "driver-off",
+    /// "not-enabled" or "ok".
+    pub reason: Option<String>,
+    /// Windows Fast Startup is on. It can stop Wake-on-LAN from working after
+    /// a full shutdown, even when the adapter is configured correctly.
+    pub fast_startup: bool,
 }
 
 impl Default for WolStatus {
@@ -35,6 +45,10 @@ impl Default for WolStatus {
             enabled: false,
             mac: None,
             broadcast: None,
+            adapter: None,
+            kind: None,
+            reason: Some("no-adapter".to_string()),
+            fast_startup: false,
         }
     }
 }
@@ -54,34 +68,58 @@ pub fn detect_wol() -> WolStatus {
 }
 
 #[cfg(target_os = "windows")]
-const PROBE: &str = r#"
+const PROBE: &str = r##"
 $ErrorActionPreference = 'SilentlyContinue'
-$route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1
-if (-not $route) { '{}'; exit }
-$adapter = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex
-$pm = Get-NetAdapterPowerManagement -InterfaceDescription $adapter.InterfaceDescription
-$ip = Get-NetIPAddress -InterfaceIndex $route.InterfaceIndex -AddressFamily IPv4 | Where-Object { $_.PrefixOrigin -ne 'WellKnown' } | Select-Object -First 1
-$reg = $null
 $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+$virtual = 'Virtual|VMware|Hyper-V|Loopback|TAP|Tunnel|VPN|WireGuard|Tailscale|ZeroTier|Bluetooth|WAN Miniport|Pseudo|Npcap|Kernel Debug'
+$routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric)
+$routeIndex = if ($routes.Count -gt 0) { $routes[0].InterfaceIndex } else { -1 }
+$all = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.MacAddress })
+$physical = @($all | Where-Object { $_.InterfaceDescription -notmatch $virtual -and $_.Name -notmatch $virtual })
+$adapter = $physical | Where-Object { $_.InterfaceIndex -eq $routeIndex } | Select-Object -First 1
+if (-not $adapter) { $adapter = $physical | Where-Object { $_.MediaType -match '802.3' } | Select-Object -First 1 }
+if (-not $adapter) { $adapter = $physical | Select-Object -First 1 }
+if (-not $adapter) { '{}'; exit }
+$ip = Get-NetIPAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv4 | Where-Object { $_.IPAddress -notmatch '^169\.254\.' } | Select-Object -First 1
+$pm = Get-NetAdapterPowerManagement -InterfaceDescription $adapter.InterfaceDescription
+$reg = $null
 Get-ChildItem $base | ForEach-Object { $p = Get-ItemProperty $_.PSPath; if ($p.NetCfgInstanceId -eq $adapter.InterfaceGuid) { $reg = $p } }
 $magic = $null
 $magicPlain = $null
+$enableMagic = $null
 $disable = $null
+$caps = $null
+$pattern = $null
 if ($reg) {
   $magic = $reg.'*WakeOnMagicPacket'
   $magicPlain = $reg.WakeOnMagicPacket
+  $enableMagic = $reg.EnableWakeOnMagicPacket
   $disable = $reg.DisableWakeOnMagic
+  $caps = $reg.WakeUpCapabilities
+  $pattern = $reg.'*WakeOnPattern'
 }
+$fast = $null
+$fastKey = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
+if ($fastKey) { $fast = $fastKey.HiberbootEnabled }
 [pscustomobject]@{
+  name = $adapter.Name
+  description = $adapter.InterfaceDescription
+  media = [string]$adapter.MediaType
+  physical = [string]$adapter.PhysicalMediaType
   mac = $adapter.MacAddress
+  ip = $ip.IPAddress
+  prefix = $ip.PrefixLength
   pm = [string]$pm.WakeOnMagicPacket
   magic = $magic
   magicPlain = $magicPlain
+  enableMagic = $enableMagic
+  pattern = $pattern
   disable = $disable
-  ip = $ip.IPAddress
-  prefix = $ip.PrefixLength
+  caps = $caps
+  fast = $fast
+  adapters = @($physical | ForEach-Object { $_.Name })
 } | ConvertTo-Json -Compress
-"#;
+"##;
 
 #[cfg(target_os = "windows")]
 fn detect_wol_windows() -> WolStatus {
@@ -117,31 +155,96 @@ fn detect_wol_windows() -> WolStatus {
         .filter(|value| !value.is_empty())
         .map(|value| value.to_string());
 
+    if mac.is_none() {
+        return WolStatus::default();
+    }
+
+    let adapter = json["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string());
+
+    // Wi-Fi adapters usually expose the same registry keys as Ethernet but
+    // many of them cannot wake the machine at all; keep the distinction so the
+    // UI can explain the limitation instead of silently failing.
+    let identity = [
+        json["description"].as_str().unwrap_or(""),
+        json["media"].as_str().unwrap_or(""),
+        json["physical"].as_str().unwrap_or(""),
+    ]
+    .join(" ")
+    .to_ascii_lowercase();
+    let kind = if identity.contains("802.11")
+        || identity.contains("wi-fi")
+        || identity.contains("wifi")
+        || identity.contains("wireless")
+        || identity.contains("wlan")
+    {
+        "wifi"
+    } else if identity.contains("802.3") || identity.contains("ethernet") {
+        "ethernet"
+    } else {
+        "other"
+    };
+
     let pm = json["pm"].as_str().unwrap_or("").to_ascii_lowercase();
     let magic = as_int(&json["magic"]);
     let magic_plain = as_int(&json["magicPlain"]);
+    let enable_magic = as_int(&json["enableMagic"]);
+    let disable = as_int(&json["disable"]);
+    let caps = as_int(&json["caps"]);
+    let caps_magic = caps.map(|value| value & 1 != 0).unwrap_or(false);
 
-    let enabled = if pm.contains("disabled") {
+    // The adapter's power-management page is authoritative. When the driver
+    // does not expose it (common on Wi-Fi), fall back to the registry values
+    // Windows stores for the same checkbox. `*WakeOnMagicPacket` is a string
+    // on some drivers, which is why `as_int` accepts both forms.
+    let explicit = magic.or(magic_plain).or(enable_magic);
+    let mut enabled = if pm.contains("disabled") {
         false
     } else if pm.contains("enabled") {
         true
     } else {
-        magic
-            .or(magic_plain)
-            .map(|value| value != 0)
-            .unwrap_or(false)
+        explicit.map(|value| value != 0).unwrap_or(false)
+    };
+    if disable.map(|value| value != 0).unwrap_or(false) {
+        enabled = false;
+    }
+
+    let reason = if disable.map(|value| value != 0).unwrap_or(false) {
+        "disabled"
+    } else if explicit == Some(0) && !enabled {
+        "driver-off"
+    } else if !enabled {
+        "not-enabled"
+    } else {
+        "ok"
     };
 
     let broadcast = match (json["ip"].as_str(), as_int(&json["prefix"])) {
-        (Some(ip), Some(prefix)) if prefix >= 0 => subnet_broadcast(ip, prefix as u32),
+        // /31 and /32 have no useful directed broadcast.
+        (Some(ip), Some(prefix)) if (0..=30).contains(&prefix) => {
+            subnet_broadcast(ip, prefix as u32)
+        }
         _ => None,
     };
 
+    let fast_startup = as_int(&json["fast"]).map(|value| value != 0).unwrap_or(false);
+
+    // Keep the capability flag out of `enabled`, but record it in `supported`
+    // only as a hint: the checkbox still has to be on for a packet to wake it.
+    let supported = caps_magic || explicit.is_some() || pm.contains("enabled");
+
     WolStatus {
-        supported: mac.is_some(),
+        supported,
         enabled,
         mac,
         broadcast,
+        adapter,
+        kind: Some(kind.to_string()),
+        reason: Some(reason.to_string()),
+        fast_startup,
     }
 }
 

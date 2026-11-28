@@ -52,12 +52,17 @@ export function Titlebar({
       onDoubleClick={() => void toggleMaximize()}
       onPointerDown={(event) => {
         if (event.button !== 0) return;
-        if ((event.target as HTMLElement).closest("button")) return;
-        // The native drag region handles the window; this is a fallback for
-        // areas where the attribute cannot be applied.
-        if ((event.target as HTMLElement).closest("[data-tauri-drag-region]")) {
+        const target = event.target as HTMLElement;
+        if (
+          target.closest(
+            "button, a, input, textarea, select, [data-no-drag]",
+          )
+        ) {
           return;
         }
+        // The native drag region is the primary path. Calling the command as
+        // well makes dragging reliable on WebView2 builds where the attribute
+        // is ignored, without affecting the window buttons.
         void startDragging();
       }}
       className="flex h-13 shrink-0 select-none items-center justify-between gap-3 px-4"

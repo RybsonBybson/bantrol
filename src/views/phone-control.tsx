@@ -175,7 +175,11 @@ export function PhoneControlView({
     (async () => {
       let id = demoDeviceId ?? null;
       if (!id && isTauri()) {
-        id = await getControllerDevice(label);
+        try {
+          id = await getControllerDevice(label);
+        } catch {
+          id = null;
+        }
       }
       if (!alive) return;
       setDeviceId(id);
@@ -270,6 +274,18 @@ export function PhoneControlView({
     <div className="flex h-full flex-col bg-background">
       <header
         data-tauri-drag-region
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          const target = event.target as HTMLElement;
+          if (
+            target.closest(
+              "button, a, input, textarea, select, [data-no-drag]",
+            )
+          ) {
+            return;
+          }
+          if (isTauri()) void getCurrentWindow().startDragging();
+        }}
         className="flex h-12 shrink-0 select-none items-center justify-between gap-3 px-3"
       >
         <div data-tauri-drag-region className="flex min-w-0 items-center gap-2">

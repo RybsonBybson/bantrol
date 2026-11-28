@@ -105,6 +105,11 @@ export class RemoteConnection {
   private socket: WebSocket | null = null;
   private currentFrame: string | null = null;
   private closedByUser = false;
+  private lastMessageAt = 0;
+  private heartbeat: number | null = null;
+  private moveFrame: number | null = null;
+  private moveFrameIsRaf = false;
+  private pendingMove: { x: number; y: number } | null = null;
 
   connect(info: PairInfo, deviceName: string, handlers: ConnectionHandlers) {
     this.close();
@@ -115,6 +120,8 @@ export class RemoteConnection {
     this.socket = socket;
 
     socket.onopen = () => {
+      this.lastMessageAt = Date.now();
+      this.startHeartbeat();
       socket.send(
         JSON.stringify({
           type: "hello",
@@ -127,6 +134,9 @@ export class RemoteConnection {
     };
 
     socket.onmessage = (event) => {
+      // Any traffic proves the link is alive. The desktop also sends a ping
+      // every few seconds, so a silent socket is detected even if frames stop.
+      this.lastMessageAt = Date.now();
       if (typeof event.data === "string") {
         try {
           const message = JSON.parse(event.data) as {
@@ -148,6 +158,11 @@ export class RemoteConnection {
               broadcast?: string | null;
             };
           };
+          if (message.type === "ping") {
+            this.send({ type: "pong" });
+            return;
+          }
+          if (message.type === "pong") return;
           if (message.type === "ready") {
             handlers.onReady({
               deviceName: message.deviceName ?? info.name,
@@ -209,12 +224,85 @@ export class RemoteConnection {
     };
 
     socket.onclose = () => {
+      this.stopHeartbeat();
+      this.clearMoveFrame();
+      this.pendingMove = null;
       if (!this.closedByUser) handlers.onClose();
     };
   }
 
   get connected() {
     return this.socket?.readyState === WebSocket.OPEN;
+  }
+
+  private startHeartbeat() {
+    this.stopHeartbeat();
+    this.heartbeat = window.setInterval(() => {
+      if (this.socket?.readyState !== WebSocket.OPEN) return;
+      // No traffic for a while means the phone lost Wi-Fi or the desktop went
+      // away. Closing the socket makes the UI react immediately instead of
+      // waiting for the operating system's much slower TCP timeout.
+      if (Date.now() - this.lastMessageAt > 9000) {
+        this.stopHeartbeat();
+        try {
+          this.socket.close();
+        } catch {
+          // Already closing.
+        }
+        return;
+      }
+      this.send({ type: "ping" });
+    }, 2500);
+  }
+
+  private stopHeartbeat() {
+    if (this.heartbeat !== null) {
+      window.clearInterval(this.heartbeat);
+      this.heartbeat = null;
+    }
+  }
+
+  private clearMoveFrame() {
+    if (this.moveFrame === null) return;
+    if (this.moveFrameIsRaf) {
+      window.cancelAnimationFrame(this.moveFrame);
+    } else {
+      window.clearTimeout(this.moveFrame);
+    }
+    this.moveFrame = null;
+  }
+
+  /**
+   * Coalesces pointer moves to one message per animation frame and always
+   * sends the newest position. A slow link can therefore never build a queue
+   * of stale positions, and the cursor never freezes at an old coordinate.
+   */
+  private queueMove(x: number, y: number) {
+    this.pendingMove = { x, y };
+    if (this.moveFrame !== null) return;
+
+    if (typeof window.requestAnimationFrame === "function") {
+      this.moveFrameIsRaf = true;
+      this.moveFrame = window.requestAnimationFrame(() => {
+        this.moveFrame = null;
+        this.flushMove();
+      });
+    } else {
+      this.moveFrameIsRaf = false;
+      this.moveFrame = window.setTimeout(() => {
+        this.moveFrame = null;
+        this.flushMove();
+      }, 16);
+    }
+  }
+
+  private flushMove() {
+    this.clearMoveFrame();
+    const next = this.pendingMove;
+    this.pendingMove = null;
+    if (next) {
+      this.send({ type: "pointer", action: "move", x: next.x, y: next.y });
+    }
   }
 
   private send(payload: Record<string, unknown>) {
@@ -229,6 +317,13 @@ export class RemoteConnection {
     y: number,
     button: "left" | "right" = "left",
   ) {
+    if (action === "move") {
+      this.queueMove(x, y);
+      return;
+    }
+    // A click must land where the user sees the cursor, so flush any move that
+    // is still waiting for the next frame before sending it.
+    this.flushMove();
     this.send({ type: "pointer", action, x, y, button });
   }
 
@@ -257,6 +352,9 @@ export class RemoteConnection {
 
   close() {
     this.closedByUser = true;
+    this.stopHeartbeat();
+    this.clearMoveFrame();
+    this.pendingMove = null;
     if (this.currentFrame) {
       URL.revokeObjectURL(this.currentFrame);
       this.currentFrame = null;

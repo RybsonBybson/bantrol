@@ -82,8 +82,8 @@ export function Dashboard({
                   <button
                     type="button"
                     onClick={() => setRevealed((value) => !value)}
-                    aria-label={revealed ? "Ukryj kod" : "Pokaż kod"}
-                    title={revealed ? "Ukryj" : "Pokaż"}
+                    aria-label={revealed ? "Ukryj QR" : "Pokaż QR"}
+                    title={revealed ? "Ukryj QR" : "Pokaż QR"}
                     className="flex items-center gap-1.5 rounded-full bg-background/15 px-3 py-1.5 text-[11px] font-semibold transition-colors hover:bg-background/25"
                   >
                     {revealed ? (
@@ -91,7 +91,7 @@ export function Dashboard({
                     ) : (
                       <Eye className="size-3.5" />
                     )}
-                    {revealed ? "Ukryj" : "Pokaż"}
+                    {revealed ? "Ukryj QR" : "Pokaż QR"}
                   </button>
                 </div>
 

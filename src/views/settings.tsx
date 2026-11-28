@@ -153,8 +153,28 @@ function SliderRow({
 /** Short, plain-language label for the Wake-on-LAN state. */
 function wolLabel(wol: WolStatus) {
   if (wol.enabled) return "Aktywny";
-  if (wol.supported) return "Wyłączony w systemie";
+  if (wol.supported) return "Wyłączony";
   return "Nieobsługiwany";
+}
+
+/** One actionable sentence instead of technical driver details. */
+function wolHint(wol: WolStatus) {
+  if (!wol.supported) return "Brak aktywnej karty sieciowej.";
+  if (!wol.enabled) {
+    if (wol.reason === "disabled") {
+      return "Wybudzanie jest wyłączone w systemie.";
+    }
+    return "Włącz wybudzanie w ustawieniach karty sieciowej.";
+  }
+  if (wol.fastStartup) {
+    return "Wyłącz szybkie uruchamianie, aby budzić po wyłączeniu.";
+  }
+  if (wol.kind === "wifi") {
+    return "Wi-Fi: budzenie może wymagać kabla sieciowego.";
+  }
+  return wol.adapter
+    ? `Gotowe przez kartę ${wol.adapter}.`
+    : "Telefon może wybudzić ten komputer.";
 }
 
 export function SettingsView({
@@ -216,9 +236,7 @@ export function SettingsView({
           <div className="min-w-0">
             <p className="text-sm font-semibold">Wake-on-LAN</p>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              {wol.enabled
-                ? "Telefon może wybudzić ten komputer."
-                : "Włącz wybudzanie w ustawieniach karty sieciowej."}
+              {wolHint(wol)}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
