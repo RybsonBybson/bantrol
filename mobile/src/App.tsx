@@ -24,6 +24,7 @@ import {
   RotateCcw,
   RotateCw,
   ScanLine,
+  SlidersHorizontal,
   Snowflake,
   Trash2,
   WifiOff,
@@ -40,12 +41,12 @@ import {
 import {
   RemoteConnection,
   sendPowerAction,
-  type ControlMessage,
   type PowerAction,
   type ReadyInfo,
 } from "@/lib/connection";
 import { usePullToRefresh } from "@/lib/use-pull-to-refresh";
 import {
+  clearDeviceCredentials,
   deviceId,
   deviceKey,
   discoverComputers,
@@ -54,9 +55,11 @@ import {
   parsePairingLink,
   removeDevice,
   saveDevice,
+  syncDeviceAddresses,
   updateDeviceToken,
   updateDeviceWol,
   wakeComputer,
+  type DiscoveredComputer,
   type PairInfo,
 } from "@/lib/pairing";
 import {
@@ -1133,6 +1136,19 @@ function RemoteScreen({
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const panRef = useRef(pan);
   panRef.current = pan;
+  const [sensitivity, setSensitivity] = useState(() => {
+    try {
+      const stored = Number(localStorage.getItem("bantrol.mobile.sensitivity"));
+      return Number.isFinite(stored) && stored >= 0.3 && stored <= 1.4
+        ? stored
+        : 0.8;
+    } catch {
+      return 0.8;
+    }
+  });
+  const sensitivityRef = useRef(sensitivity);
+  sensitivityRef.current = sensitivity;
+  const [sensitivityOpen, setSensitivityOpen] = useState(false);
 
   const pointers = useRef(new Map<number, Point>());
   const gesture = useRef({
@@ -1203,6 +1219,7 @@ function RemoteScreen({
   function pointerDown(event: React.PointerEvent<HTMLDivElement>) {
     if (!inputEnabled) return;
     event.preventDefault();
+    setSensitivityOpen(false);
     event.currentTarget.setPointerCapture(event.pointerId);
     pointers.current.set(event.pointerId, {
       x: event.clientX,
@@ -1314,7 +1331,7 @@ function RemoteScreen({
       // smaller part of the remote screen. This keeps the cursor under the
       // finger and makes fine positioning much easier.
       const scale = zoomRef.current > 1.02 ? zoomRef.current : 1;
-      const speed = 1.6;
+      const speed = sensitivityRef.current;
       const next = {
         x: clamp(
           cursorRef.current.x +
@@ -1410,6 +1427,19 @@ function RemoteScreen({
           )}
           <button
             type="button"
+            onClick={() => setSensitivityOpen((value) => !value)}
+            aria-label="Czułość kursora"
+            aria-pressed={sensitivityOpen}
+            className={`flex size-9 items-center justify-center rounded-xl ${
+              sensitivityOpen
+                ? "bg-[#ee6c4d] text-[#e0fbfc]"
+                : "bg-[#181d26]/90 text-[#e0fbfc]"
+            }`}
+          >
+            <SlidersHorizontal className="size-4" />
+          </button>
+          <button
+            type="button"
             onClick={onFullscreen}
             aria-label={fullscreenOn ? "Wyjdź z pełnego ekranu" : "Pełny ekran"}
             className="flex size-9 items-center justify-center rounded-xl bg-[#181d26]/90 text-[#e0fbfc]"
@@ -1430,6 +1460,44 @@ function RemoteScreen({
           </button>
         </div>
       </div>
+
+      {sensitivityOpen && (
+        <div
+          className="absolute inset-x-3 z-30 rounded-2xl bg-[#181d26]/95 px-4 py-3"
+          style={{ top: "calc(4.5rem + env(safe-area-inset-top))" }}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <div className="mb-2 flex items-center justify-between text-[11px] font-bold text-[#98c1d9]">
+            <span>Czułość kursora</span>
+            <span className="text-[#e0fbfc]">{sensitivity.toFixed(1)}×</span>
+          </div>
+          <input
+            type="range"
+            min={0.3}
+            max={1.4}
+            step={0.1}
+            value={sensitivity}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              setSensitivity(next);
+              try {
+                localStorage.setItem(
+                  "bantrol.mobile.sensitivity",
+                  String(next),
+                );
+              } catch {
+                // Private mode: the value stays for this session only.
+              }
+            }}
+            aria-label="Czułość kursora"
+            className="w-full cursor-pointer accent-[#ee6c4d]"
+          />
+          <div className="mt-1 flex justify-between text-[10px] text-[#98c1d9]">
+            <span>Precyzyjnie</span>
+            <span>Szybko</span>
+          </div>
+        </div>
+      )}
 
       <div
         ref={padRef}
@@ -1693,7 +1761,6 @@ export default function App() {
   tabRef.current = tab;
   const keyboardRef = useRef(showKeyboard);
   keyboardRef.current = showKeyboard;
-  const controlRef = useRef<(message: ControlMessage) => void>(() => {});
   const backRef = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -1756,28 +1823,31 @@ export default function App() {
     };
   }, []);
 
-  // Report the current screen to the desktop so its control window can mirror
-  // what the phone shows.
-  useEffect(() => {
-    if (screen !== "remote" || !connection.current.connected) return;
-    connection.current.state({
-      screen: "remote",
-      tab,
-      keyboard: showKeyboard,
-      inputEnabled,
-      name,
-      devices: devices.map((device) => ({
-        name: device.name,
-        online: computer ? deviceKey(device) === deviceKey(computer) : false,
-      })),
-    });
-  }, [screen, tab, showKeyboard, inputEnabled, ready, devices, computer, name]);
+  function applyDiscovered(found: DiscoveredComputer[]) {
+    // The router may give the computer a new address after a restart. Keep the
+    // saved entries current so tapping one connects to the live address.
+    const next = syncDeviceAddresses(found);
+    setDevices(next);
+    setOnlineKeys(new Set(found.map((item) => `${item.host}:${item.port}`)));
+
+    const current = computerRef.current;
+    if (!current) return;
+    const updated = next.find(
+      (item) => item.name === current.name && item.deviceId === current.deviceId,
+    );
+    if (
+      updated &&
+      (updated.host !== current.host || updated.port !== current.port)
+    ) {
+      setComputer(updated);
+      computerRef.current = updated;
+    }
+  }
 
   // Ask the local network which saved computers are switched on. This is also
   // the refresh action behind pull-to-refresh and app resume.
   async function refreshOnline() {
-    const found = await discoverComputers();
-    setOnlineKeys(new Set(found.map((item) => `${item.host}:${item.port}`)));
+    applyDiscovered(await discoverComputers());
   }
 
   useEffect(() => {
@@ -1785,8 +1855,7 @@ export default function App() {
     let alive = true;
     const check = async () => {
       const found = await discoverComputers();
-      if (!alive) return;
-      setOnlineKeys(new Set(found.map((item) => `${item.host}:${item.port}`)));
+      if (alive) applyDiscovered(found);
     };
     void check();
     const timer = window.setInterval(() => void check(), 8000);
@@ -1800,25 +1869,29 @@ export default function App() {
   // the online list and reconnect the remote session as soon as it is visible
   // again or the network comes back.
   useEffect(() => {
-    const resume = () => {
+    const resume = async () => {
       if (document.visibilityState === "hidden") return;
       if (screenRef.current === "pair") {
-        void refreshOnline();
+        await refreshOnline();
       } else if (
         screenRef.current === "remote" &&
         computerRef.current &&
         !connection.current.connected
       ) {
-        connect(computerRef.current);
+        // The computer may have rebooted and received a new address while the
+        // phone was asleep. Sync the saved entry before reconnecting.
+        applyDiscovered(await discoverComputers());
+        if (computerRef.current) connect(computerRef.current);
       }
     };
-    document.addEventListener("visibilitychange", resume);
-    window.addEventListener("online", resume);
-    window.addEventListener("focus", resume);
+    const wake = () => void resume();
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("online", wake);
+    window.addEventListener("focus", wake);
     return () => {
-      document.removeEventListener("visibilitychange", resume);
-      window.removeEventListener("online", resume);
-      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", wake);
+      window.removeEventListener("online", wake);
+      window.removeEventListener("focus", wake);
     };
   }, []);
 
@@ -1844,10 +1917,33 @@ export default function App() {
       connection.current.power(action);
       return;
     }
-    await sendPowerAction(device, name, action);
+    try {
+      await sendPowerAction(device, name, action);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (/kod parowania/i.test(message)) {
+        // The computer no longer trusts the saved token, for example after its
+        // settings were reset. Ask for the current code instead of failing.
+        setDevices(clearDeviceCredentials(deviceKey(device)));
+        setPowerSheet(null);
+        setTab("pair");
+        setScreen("pair");
+        setError("Komputer wymaga ponownego parowania. Wpisz nowy kod.");
+      }
+      throw error;
+    }
   }
 
   function connect(info: PairInfo) {
+    if (!info.token && !info.code) {
+      // Credentials were dropped after a rejected token; send the user to the
+      // code field instead of retrying a connection that cannot succeed.
+      setComputer(info);
+      setTab("pair");
+      setScreen("pair");
+      setError("Wpisz 6-cyfrowy kod z komputera, aby połączyć się ponownie.");
+      return;
+    }
     setError(null);
     setFrameUrl(null);
     setFrameSize(null);
@@ -1865,8 +1961,19 @@ export default function App() {
 
     connection.current.connect(merged, name, {
       onReady: (infoReady) => {
-        if (infoReady.token) setDevices(updateDeviceToken(key, infoReady.token));
-        if (infoReady.wol) setDevices(updateDeviceWol(key, infoReady.wol));
+        // Keep the saved copy and the live `computer` in sync. The desktop can
+        // return a refreshed token, and an old token would break the automatic
+        // reconnect after the computer restarts.
+        let next = infoReady.token
+          ? updateDeviceToken(key, infoReady.token)
+          : loadDevices();
+        if (infoReady.wol) next = updateDeviceWol(key, infoReady.wol);
+        setDevices(next);
+        const updated = next.find((item) => deviceKey(item) === key);
+        if (updated) {
+          setComputer(updated);
+          computerRef.current = updated;
+        }
         setReady(infoReady);
         setInputEnabled(infoReady.inputEnabled);
         setOnlineKeys((current) => new Set(current).add(key));
@@ -1874,6 +1981,22 @@ export default function App() {
       },
       onFrame: (url) => setFrameUrl(url),
       onError: (message) => {
+        if (/kod parowania/i.test(message)) {
+          // The computer no longer recognises this phone (for example after
+          // its saved devices were cleared). Drop the stale credentials and
+          // send the user to the code field instead of retrying forever.
+          const next = clearDeviceCredentials(key);
+          setDevices(next);
+          const updated = next.find((item) => deviceKey(item) === key);
+          if (updated) {
+            setComputer(updated);
+            computerRef.current = updated;
+          }
+          setTab("pair");
+          setScreen("pair");
+          setError("Kod parowania się zmienił. Wpisz nowy kod z komputera.");
+          return;
+        }
         setError(message);
         setScreen("pair");
       },
@@ -1886,7 +2009,6 @@ export default function App() {
         setScreen("pair");
         setError("Połączenie zakończone. Wybierz urządzenie i połącz ponownie.");
       },
-      onControl: (message) => controlRef.current(message),
     });
   }
 
@@ -1925,30 +2047,6 @@ export default function App() {
     })();
   }
   backRef.current = handleBack;
-
-  function handleControl(message: ControlMessage) {
-    if (message.action === "tab") {
-      if (screenRef.current === "remote") disconnect();
-      setTab(message.value);
-      return;
-    }
-    if (message.action === "keyboard") {
-      setShowKeyboard((value) => !value);
-      return;
-    }
-    if (message.action === "back") {
-      handleBack();
-      return;
-    }
-    if (message.action === "tap") {
-      connection.current.pointer("click", message.x, message.y, "left");
-      return;
-    }
-    if (message.action === "text") {
-      connection.current.text(message.text);
-    }
-  }
-  controlRef.current = handleControl;
 
   function changeManualCode(value: string) {
     setManualCode(value.replace(/\D/g, "").slice(0, 6));

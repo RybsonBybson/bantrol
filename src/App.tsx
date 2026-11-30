@@ -19,13 +19,11 @@ import {
   getSettings,
   getStatus,
   isTauri,
-  openPhoneWindow,
   refreshWol,
   regeneratePairingCode,
   saveSettings,
   startServer,
   stopServer,
-  type SavedDevice,
   type ServerStatus,
   type Settings,
 } from "@/lib/tauri";
@@ -164,13 +162,6 @@ export default function App() {
     }
   }
 
-  function openPhone(device: SavedDevice) {
-    if (!isTauri()) return;
-    void openPhoneWindow(device.id).catch(() =>
-      setError("Nie udało się otworzyć okna telefonu."),
-    );
-  }
-
   const updateInProgress =
     updater.phase === "checking" ||
     updater.phase === "downloading" ||
@@ -279,7 +270,6 @@ export default function App() {
                 {view === "phones" && (
                   <PhonesView
                     status={status}
-                    onOpen={openPhone}
                     onForget={forgetDevice}
                     onClear={clearDevices}
                   />

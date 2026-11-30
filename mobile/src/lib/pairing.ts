@@ -95,7 +95,7 @@ export async function discoverComputers(): Promise<DiscoveredComputer[]> {
   }
 }
 
-/** A key that is stable for one computer even if its address changes. */
+/** The current address of a computer, used as its key in the saved list. */
 export function deviceKey(info: PairInfo) {
   return `${info.host}:${info.port}`;
 }
@@ -153,6 +153,42 @@ export function updateDeviceToken(key: string, token: string): PairInfo[] {
   if (current && deviceKey(current) === key) {
     saveLastComputer({ ...current, token });
   }
+  return next;
+}
+
+/**
+ * Drops stale credentials after the computer no longer accepts them, so the
+ * next attempt asks for the current pairing code instead of retrying forever.
+ */
+export function clearDeviceCredentials(key: string): PairInfo[] {
+  const next = readDevices().map((item) =>
+    deviceKey(item) === key ? { ...item, code: "", token: undefined } : item,
+  );
+  writeDevices(next);
+  const current = loadLastComputer();
+  if (current && deviceKey(current) === key) {
+    saveLastComputer({ ...current, code: "", token: undefined });
+  }
+  return next;
+}
+
+/**
+ * Keeps saved computers reachable when the router hands out a new address
+ * after a restart. Matching is by name and only when the name is unique, so
+ * two computers with the same name are never mixed up.
+ */
+export function syncDeviceAddresses(found: DiscoveredComputer[]): PairInfo[] {
+  const devices = readDevices();
+  let changed = false;
+  const next = devices.map((device) => {
+    const matches = found.filter((item) => item.name === device.name);
+    if (matches.length !== 1) return device;
+    const match = matches[0];
+    if (match.host === device.host && match.port === device.port) return device;
+    changed = true;
+    return { ...device, host: match.host, port: match.port };
+  });
+  if (changed) writeDevices(next);
   return next;
 }
 

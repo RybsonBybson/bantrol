@@ -1,12 +1,10 @@
 use crate::power::WolStatus;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 
 /// User-facing configuration, persisted as JSON in the app config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,14 +137,6 @@ pub struct AppState {
     pub screen: RwLock<(u32, u32)>,
     pub shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub frame_tx: RwLock<Option<broadcast::Sender<Arc<Vec<u8>>>>>,
-    /// Latest desktop frame, used by the phone-control window.
-    pub latest_frame: RwLock<Option<Arc<Vec<u8>>>>,
-    /// Live link to each connected phone, used to send control commands.
-    pub phone_links: Mutex<HashMap<String, mpsc::UnboundedSender<String>>>,
-    /// The screen the phone currently shows, as reported by the phone.
-    pub phone_states: RwLock<HashMap<String, Value>>,
-    /// Maps a control-window label to the phone it controls.
-    pub controllers: Mutex<HashMap<String, String>>,
     /// Wake-on-LAN state of this computer's active adapter.
     pub wol: RwLock<WolStatus>,
 }
@@ -170,10 +160,6 @@ impl AppState {
             screen: RwLock::new((1920, 1080)),
             shutdown: Mutex::new(None),
             frame_tx: RwLock::new(None),
-            latest_frame: RwLock::new(None),
-            phone_links: Mutex::new(HashMap::new()),
-            phone_states: RwLock::new(HashMap::new()),
-            controllers: Mutex::new(HashMap::new()),
             wol: RwLock::new(WolStatus::default()),
         }
     }
@@ -248,49 +234,6 @@ impl AppState {
         }
     }
 
-    /// Registers the live socket of a connected phone.
-    pub fn register_phone(&self, id: &str, sender: mpsc::UnboundedSender<String>) {
-        if let Ok(mut links) = self.phone_links.lock() {
-            links.insert(id.to_string(), sender);
-        }
-    }
-
-    pub fn unregister_phone(&self, id: &str) {
-        if let Ok(mut links) = self.phone_links.lock() {
-            links.remove(id);
-        }
-        if let Ok(mut states) = self.phone_states.write() {
-            states.remove(id);
-        }
-    }
-
-    /// Sends one JSON control message to a connected phone.
-    pub fn send_phone(&self, id: &str, message: String) -> Result<(), String> {
-        let links = self
-            .phone_links
-            .lock()
-            .map_err(|_| "Nie można odczytać stanu połączenia.".to_string())?;
-        let sender = links
-            .get(id)
-            .ok_or_else(|| "Telefon nie jest teraz połączony.".to_string())?;
-        sender
-            .send(message)
-            .map_err(|_| "Telefon nie jest teraz połączony.".to_string())
-    }
-
-    pub fn set_phone_state(&self, id: &str, state: Value) {
-        if let Ok(mut states) = self.phone_states.write() {
-            states.insert(id.to_string(), state);
-        }
-    }
-
-    pub fn phone_state(&self, id: &str) -> Option<Value> {
-        self.phone_states
-            .read()
-            .ok()
-            .and_then(|states| states.get(id).cloned())
-    }
-
     /// True when the given phone is allowed to connect with a saved token.
     pub fn verify_token(&self, id: &str, token: &str) -> bool {
         if id.is_empty() || token.is_empty() {
@@ -306,20 +249,27 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Remember a phone and return the fresh token for it.
+    /// Remember a phone and return its token. The token stays stable across
+    /// reconnects and restarts so the phone can keep controlling this computer
+    /// without asking for a new pairing code every time.
     pub fn remember_device(&self, id: &str, name: &str) -> String {
-        let token = generate_token();
         let now = now_secs();
+        let mut token = generate_token();
         if let Ok(mut devices) = self.saved_devices.write() {
-            devices.retain(|device| device.id != id);
-            devices.push(SavedDevice {
-                id: id.to_string(),
-                name: name.to_string(),
-                token: token.clone(),
-                last_seen: now,
-            });
-            while devices.len() > 16 {
-                devices.remove(0);
+            if let Some(device) = devices.iter_mut().find(|device| device.id == id) {
+                device.name = name.to_string();
+                device.last_seen = now;
+                token = device.token.clone();
+            } else {
+                devices.push(SavedDevice {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    token: token.clone(),
+                    last_seen: now,
+                });
+                while devices.len() > 16 {
+                    devices.remove(0);
+                }
             }
         }
         self.persist_devices();

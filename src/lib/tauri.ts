@@ -46,15 +46,6 @@ export interface ServerStatus {
   wol: WolStatus;
 }
 
-export interface PhoneState {
-  screen?: "boot" | "pair" | "connecting" | "remote";
-  tab?: "pair" | "devices";
-  keyboard?: boolean;
-  inputEnabled?: boolean;
-  name?: string;
-  devices?: Array<{ name: string; online?: boolean }>;
-}
-
 export const defaultSettings: Settings = {
   theme: "system",
   autostartMode: "off",
@@ -204,39 +195,4 @@ export async function getAppVersion(): Promise<string> {
   } catch {
     return __APP_VERSION__;
   }
-}
-
-export async function openPhoneWindow(deviceId: string) {
-  if (!isTauri()) return;
-  await invoke("open_phone_window", { deviceId });
-}
-
-export async function getControllerDevice(
-  label: string,
-): Promise<string | null> {
-  if (!isTauri()) return null;
-  return invoke<string | null>("get_controller_device", { label });
-}
-
-export async function sendPhoneControl(
-  deviceId: string,
-  message: Record<string, unknown>,
-) {
-  if (!isTauri()) return;
-  await invoke("send_phone_control", {
-    deviceId,
-    message: { type: "control", ...message },
-  });
-}
-
-export async function getPhoneState(
-  deviceId: string,
-): Promise<PhoneState | null> {
-  if (!isTauri()) return null;
-  return invoke<PhoneState | null>("get_phone_state", { deviceId });
-}
-
-export async function getLatestFrame(): Promise<string | null> {
-  if (!isTauri()) return null;
-  return invoke<string | null>("get_latest_frame");
 }

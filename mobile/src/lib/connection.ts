@@ -15,28 +15,11 @@ export type PowerAction =
   | "hibernate"
   | "lock";
 
-export interface PhoneStatePayload {
-  screen?: "boot" | "pair" | "connecting" | "remote";
-  tab?: "pair" | "devices";
-  keyboard?: boolean;
-  inputEnabled?: boolean;
-  name?: string;
-  devices?: Array<{ name: string; online?: boolean }>;
-}
-
-export type ControlMessage =
-  | { action: "tab"; value: "pair" | "devices" }
-  | { action: "keyboard" }
-  | { action: "back" }
-  | { action: "tap"; x: number; y: number }
-  | { action: "text"; text: string };
-
 export interface ConnectionHandlers {
   onReady: (info: ReadyInfo) => void;
   onFrame: (url: string) => void;
   onError: (message: string) => void;
   onClose: () => void;
-  onControl?: (message: ControlMessage) => void;
 }
 
 /**
@@ -105,6 +88,7 @@ export class RemoteConnection {
   private socket: WebSocket | null = null;
   private currentFrame: string | null = null;
   private closedByUser = false;
+  private failed = false;
   private lastMessageAt = 0;
   private heartbeat: number | null = null;
   private moveFrame: number | null = null;
@@ -114,6 +98,7 @@ export class RemoteConnection {
   connect(info: PairInfo, deviceName: string, handlers: ConnectionHandlers) {
     this.close();
     this.closedByUser = false;
+    this.failed = false;
 
     const socket = new WebSocket(`ws://${info.host}:${info.port}/ws`);
     socket.binaryType = "blob";
@@ -134,6 +119,8 @@ export class RemoteConnection {
     };
 
     socket.onmessage = (event) => {
+      // A replaced socket must never feed the new session with old frames.
+      if (this.socket !== socket) return;
       // Any traffic proves the link is alive. The desktop also sends a ping
       // every few seconds, so a silent socket is detected even if frames stop.
       this.lastMessageAt = Date.now();
@@ -146,11 +133,6 @@ export class RemoteConnection {
             inputEnabled?: boolean;
             clients?: number;
             token?: string;
-            action?: string;
-            value?: string;
-            text?: string;
-            x?: number;
-            y?: number;
             wol?: {
               supported?: boolean;
               enabled?: boolean;
@@ -179,31 +161,13 @@ export class RemoteConnection {
                 : undefined,
             });
           } else if (message.type === "error") {
+            this.failed = true;
             handlers.onError(
               message.message ?? "Nie udało się połączyć z komputerem.",
             );
-          } else if (message.type === "control" && handlers.onControl) {
-            if (message.action === "tab") {
-              handlers.onControl({
-                action: "tab",
-                value: message.value === "devices" ? "devices" : "pair",
-              });
-            } else if (message.action === "keyboard") {
-              handlers.onControl({ action: "keyboard" });
-            } else if (message.action === "back") {
-              handlers.onControl({ action: "back" });
-            } else if (message.action === "text") {
-              handlers.onControl({ action: "text", text: message.text ?? "" });
-            } else if (message.action === "tap") {
-              handlers.onControl({
-                action: "tap",
-                x: message.x ?? 0,
-                y: message.y ?? 0,
-              });
-            }
           }
         } catch {
-          // Ignore malformed control messages.
+          // Ignore malformed messages.
         }
         return;
       }
@@ -220,14 +184,17 @@ export class RemoteConnection {
     };
 
     socket.onerror = () => {
+      if (this.socket !== socket) return;
+      this.failed = true;
       handlers.onError("Nie udało się połączyć. Sprawdź, czy komputer jest gotowy.");
     };
 
     socket.onclose = () => {
+      if (this.socket !== socket) return;
       this.stopHeartbeat();
       this.clearMoveFrame();
       this.pendingMove = null;
-      if (!this.closedByUser) handlers.onClose();
+      if (!this.closedByUser && !this.failed) handlers.onClose();
     };
   }
 
@@ -338,11 +305,6 @@ export class RemoteConnection {
   text(value: string) {
     if (!value) return;
     this.send({ type: "text", text: value });
-  }
-
-  /** Reports what the phone shows so the desktop can mirror it. */
-  state(state: PhoneStatePayload) {
-    this.send({ type: "phone_state", state });
   }
 
   /** Asks the computer to sleep, shut down, restart, hibernate or lock. */
