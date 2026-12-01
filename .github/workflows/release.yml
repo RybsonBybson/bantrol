@@ -227,12 +227,37 @@ jobs:
           cp -R mobile/src-tauri/icons/android/. "$RES/"
           find "$RES" -name 'ic_launcher*' | sort
 
+      # Shared CI runners occasionally get HTTP 429 from Maven Central while
+      # Gradle resolves the Kotlin plugin. Gradle treats that as fatal, so make
+      # the network a little more forgiving before building.
+      - name: Tune Gradle downloads
+        run: |
+          cat >> mobile/src-tauri/gen/android/gradle.properties <<'EOF'
+          systemProp.org.gradle.internal.http.connectionTimeout=120000
+          systemProp.org.gradle.internal.http.socketTimeout=120000
+          systemProp.org.gradle.internal.repository.max.tentatives=6
+          systemProp.org.gradle.internal.repository.initial.backoff=1000
+          EOF
+
       # The generated project already allows cleartext traffic for debug builds
       # (manifestPlaceholders[usesCleartextTraffic] = "true"), which is what the
       # phone needs to reach the desktop over the local network.
       - name: Build Android APK
         working-directory: mobile
-        run: npm run tauri android build -- --apk --debug --target aarch64
+        shell: bash
+        run: |
+          # A rate-limited registry is temporary, so retry the whole build a
+          # few times instead of failing the release on the first 429.
+          for attempt in 1 2 3 4; do
+            echo "Android build attempt $attempt"
+            if npm run tauri android build -- --apk --debug --target aarch64; then
+              exit 0
+            fi
+            if [ "$attempt" = "4" ]; then
+              exit 1
+            fi
+            sleep $((attempt * 30))
+          done
 
       - name: Collect APK
         run: |
