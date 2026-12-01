@@ -122,6 +122,14 @@ pub struct ServerStatus {
     pub wol: WolStatus,
 }
 
+/// Lowered capture settings used while the phone reports a slow link.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamTune {
+    pub width: u32,
+    pub fps: u32,
+    pub quality: u8,
+}
+
 pub struct AppState {
     pub settings: RwLock<Settings>,
     pub settings_path: PathBuf,
@@ -137,6 +145,8 @@ pub struct AppState {
     pub screen: RwLock<(u32, u32)>,
     pub shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     pub frame_tx: RwLock<Option<broadcast::Sender<Arc<Vec<u8>>>>>,
+    /// Temporary stream settings requested by a phone on a weak Wi-Fi link.
+    pub stream_tune: RwLock<Option<StreamTune>>,
     /// Wake-on-LAN state of this computer's active adapter.
     pub wol: RwLock<WolStatus>,
 }
@@ -160,6 +170,7 @@ impl AppState {
             screen: RwLock::new((1920, 1080)),
             shutdown: Mutex::new(None),
             frame_tx: RwLock::new(None),
+            stream_tune: RwLock::new(None),
             wol: RwLock::new(WolStatus::default()),
         }
     }
@@ -215,11 +226,18 @@ impl AppState {
     }
 
     pub fn remove_device(&self, name: &str) {
-        let _ = self
+        let previous = self
             .clients
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 Some(value.saturating_sub(1))
-            });
+            })
+            .unwrap_or(0);
+        // The last phone leaving restores the user's normal stream settings.
+        if previous <= 1 {
+            if let Ok(mut tune) = self.stream_tune.write() {
+                *tune = None;
+            }
+        }
         if let Ok(mut devices) = self.devices.write() {
             if let Some(index) = devices.iter().position(|device| device == name) {
                 devices.remove(index);

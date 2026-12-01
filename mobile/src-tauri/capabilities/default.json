@@ -21,6 +21,14 @@
       "allow": [{ "path": "$APPCACHE/**" }]
     },
     {
+      "identifier": "fs:allow-stat",
+      "allow": [{ "path": "$APPCACHE/**" }]
+    },
+    {
+      "identifier": "fs:allow-read-file",
+      "allow": [{ "path": "$APPCACHE/**" }]
+    },
+    {
       "identifier": "http:default",
       "allow": [{ "url": "https://**" }]
     },

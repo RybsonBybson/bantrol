@@ -12,6 +12,16 @@ export interface MobileUpdate {
   /** Direct APK download URL. */
   url: string;
   pageUrl: string;
+  /** Exact byte size of the APK, when the release metadata provides it. */
+  size?: number;
+  /** SHA-256 of the APK, when the release metadata provides it. */
+  sha256?: string;
+}
+
+interface VersionInfo {
+  version: string;
+  size?: number;
+  sha256?: string;
 }
 
 export function compareVersions(a: string, b: string) {
@@ -28,6 +38,7 @@ export function compareVersions(a: string, b: string) {
 interface ReleaseAsset {
   name: string;
   browser_download_url: string;
+  size?: number;
 }
 
 interface Release {
@@ -36,12 +47,22 @@ interface Release {
   assets?: ReleaseAsset[];
 }
 
-async function versionFromFile(): Promise<string | null> {
+async function versionInfo(): Promise<VersionInfo | null> {
   try {
     const response = await fetch(VERSION_FILE, { cache: "no-store" });
     if (!response.ok) return null;
-    const data = (await response.json()) as { version?: string };
-    return data.version?.replace(/^v/i, "") ?? null;
+    const data = (await response.json()) as {
+      version?: string;
+      size?: number;
+      sha256?: string;
+    };
+    const version = data.version?.replace(/^v/i, "") ?? "";
+    if (!version) return null;
+    return {
+      version,
+      size: typeof data.size === "number" ? data.size : undefined,
+      sha256: typeof data.sha256 === "string" ? data.sha256 : undefined,
+    };
   } catch {
     return null;
   }
@@ -50,6 +71,10 @@ async function versionFromFile(): Promise<string | null> {
 export async function checkMobileUpdate(
   current: string,
 ): Promise<MobileUpdate | null> {
+  // Start the tiny metadata request first: it also carries the checksum used
+  // to verify the APK after downloading.
+  const infoPromise = versionInfo();
+
   try {
     const response = await fetch(API, {
       headers: { Accept: "application/vnd.github+json" },
@@ -61,6 +86,10 @@ export async function checkMobileUpdate(
     const version = release.tag_name?.replace(/^v/i, "");
     if (!version || compareVersions(version, current) <= 0) return null;
 
+    const info = await infoPromise;
+    const meta =
+      info && compareVersions(info.version, version) === 0 ? info : null;
+
     // Prefer the stable asset name so the download URL never depends on the
     // versioned filename tauri-action happened to produce.
     const apk = release.assets?.find(
@@ -70,13 +99,21 @@ export async function checkMobileUpdate(
       version,
       url: apk?.browser_download_url ?? STABLE_APK,
       pageUrl: release.html_url ?? RELEASES,
+      size: meta?.size ?? apk?.size,
+      sha256: meta?.sha256,
     };
   } catch {
     // GitHub's API is rate limited; the tiny version file is a fallback that
     // still lets the app discover and install a newer build.
-    const version = await versionFromFile();
-    if (!version || compareVersions(version, current) <= 0) return null;
-    return { version, url: STABLE_APK, pageUrl: RELEASES };
+    const info = await infoPromise;
+    if (!info || compareVersions(info.version, current) <= 0) return null;
+    return {
+      version: info.version,
+      url: STABLE_APK,
+      pageUrl: RELEASES,
+      size: info.size,
+      sha256: info.sha256,
+    };
   }
 }
 
@@ -93,11 +130,17 @@ export async function openInBrowser(url: string) {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
+function toHex(bytes: Uint8Array) {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
+}
+
 /**
- * Streams the APK into the app cache and launches the system installer.
- * The installer is allowed to replace the current app only when both builds
- * use the same signing key, which the release workflow guarantees by shipping
- * a stable debug keystore.
+ * Streams the APK into the app cache, checks that the file is complete and
+ * launches the system installer. The installer is allowed to replace the
+ * current app only when both builds use the same signing key, which the release
+ * workflow guarantees by shipping a stable debug keystore.
  */
 export async function downloadAndInstall(
   update: MobileUpdate,
@@ -108,38 +151,70 @@ export async function downloadAndInstall(
     return;
   }
 
-  try {
-    const { download } = await import("@tauri-apps/plugin-upload");
-    const { appCacheDir, join } = await import("@tauri-apps/api/path");
-    const { exists, remove } = await import("@tauri-apps/plugin-fs");
-    const { invoke } = await import("@tauri-apps/api/core");
+  const { download } = await import("@tauri-apps/plugin-upload");
+  const { appCacheDir, join } = await import("@tauri-apps/api/path");
+  const { exists, readFile, remove, stat } = await import("@tauri-apps/plugin-fs");
+  const { invoke } = await import("@tauri-apps/api/core");
 
-    const fileName = `bantrol-${update.version}.apk`;
-    const filePath = await join(await appCacheDir(), fileName);
+  const fileName = `bantrol-${update.version}.apk`;
+  const filePath = await join(await appCacheDir(), fileName);
 
-    // A stale partial download would make the installer fail with a confusing
-    // "problem parsing the package" dialog.
+  const clean = async () => {
     try {
       if (await exists(filePath)) await remove(filePath);
     } catch {
-      // The cache may be unavailable; the download will report the real error.
+      // The cache may be unavailable; the download reports the real error.
+    }
+  };
+
+  const verify = async () => {
+    const info = await stat(filePath);
+    if (!info.isFile) throw new Error("apk-missing");
+    if (info.size < 100_000) throw new Error("apk-truncated");
+    if (update.size && info.size !== update.size) throw new Error("apk-size");
+
+    if (update.sha256 && globalThis.crypto?.subtle) {
+      const bytes = await readFile(filePath);
+      const digest = await globalThis.crypto.subtle.digest(
+        "SHA-256",
+        bytes as unknown as BufferSource,
+      );
+      if (toHex(new Uint8Array(digest)) !== update.sha256.toLowerCase()) {
+        throw new Error("apk-checksum");
+      }
+    }
+  };
+
+  let downloaded = false;
+  try {
+    // A second attempt covers a connection that dropped mid-file. A stale or
+    // partial APK makes Android show a vague "app not installed" dialog.
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await clean();
+      await download(
+        update.url,
+        filePath,
+        ({ progressTotal, total }) => {
+          if (total > 0) {
+            onProgress(Math.min(99, Math.round((progressTotal / total) * 100)));
+          }
+        },
+        new Map([
+          ["Accept", "application/octet-stream"],
+          ["User-Agent", "Bantrol"],
+        ]),
+      );
+      if (!(await exists(filePath))) throw new Error("download-failed");
+      try {
+        await verify();
+        break;
+      } catch (error) {
+        if (attempt === 2) throw error;
+        onProgress(0);
+      }
     }
 
-    await download(
-      update.url,
-      filePath,
-      ({ progressTotal, total }) => {
-        if (total > 0) {
-          onProgress(Math.min(99, Math.round((progressTotal / total) * 100)));
-        }
-      },
-      new Map([
-        ["Accept", "application/octet-stream"],
-        ["User-Agent", "Bantrol"],
-      ]),
-    );
-
-    if (!(await exists(filePath))) throw new Error("download-failed");
+    downloaded = true;
     onProgress(100);
 
     let allowed = true;
@@ -151,14 +226,30 @@ export async function downloadAndInstall(
 
     if (!allowed) {
       await invoke("plugin:android-installer|request_install_permission");
-      allowed = await invoke<boolean>("plugin:android-installer|can_install");
+      // The permission screen returns without a result, so wait until the
+      // system reports that the switch is actually on. This also covers the
+      // case where the app was paused and resumed while the user tapped it.
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        try {
+          allowed = await invoke<boolean>(
+            "plugin:android-installer|can_install",
+          );
+        } catch {
+          allowed = true;
+        }
+        if (allowed) break;
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
+      }
       if (!allowed) throw new Error("install-permission");
     }
 
     await invoke("plugin:android-installer|install", { path: filePath });
   } catch (error) {
-    // Last resort: let the browser download and install the APK.
-    await openInBrowser(update.pageUrl);
+    // Only a broken download benefits from the browser fallback. Missing
+    // install permission needs the user to flip the Android switch instead.
+    if (!downloaded) {
+      await openInBrowser(update.url);
+    }
     throw error;
   }
 }

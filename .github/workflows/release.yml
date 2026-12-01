@@ -263,6 +263,10 @@ jobs:
         run: |
           APK=$(find mobile/src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
           cp "$APK" Bantrol-Android.apk
+          # A truncated or unsigned artifact would be rejected by Android with
+          # a generic "app not installed" dialog, so fail the release early.
+          unzip -t Bantrol-Android.apk > /dev/null
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs Bantrol-Android.apk | head -n 5
           ls -lh Bantrol-Android.apk
 
       - name: Upload APK to release
@@ -271,8 +275,12 @@ jobs:
         run: |
           TAG="v$VERSION"
           # A tiny version file lets the app check for updates even when the
-          # GitHub API is rate limited.
-          printf '{"version":"%s"}\n' "$VERSION" > android.json
+          # GitHub API is rate limited. It also carries the exact size and
+          # checksum so a half-downloaded APK is rejected before installing.
+          SIZE=$(stat -c%s Bantrol-Android.apk)
+          SHA=$(sha256sum Bantrol-Android.apk | awk '{print $1}')
+          printf '{"version":"%s","size":%s,"sha256":"%s"}\n' "$VERSION" "$SIZE" "$SHA" > android.json
+          cat android.json
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --title "Bantrol $TAG" \

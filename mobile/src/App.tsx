@@ -6,6 +6,8 @@ import {
   ArrowUp,
   CameraOff,
   Download,
+  Eye,
+  EyeOff,
   Keyboard,
   Loader2,
   Lock,
@@ -51,7 +53,9 @@ import {
   deviceKey,
   discoverComputers,
   isTauri,
+  lastSeenLabel,
   loadDevices,
+  markDeviceSeen,
   parsePairingLink,
   removeDevice,
   saveDevice,
@@ -577,6 +581,7 @@ function DevicesPanel({
         {devices.map((device) => {
           const online = onlineKeys.has(deviceKey(device));
           const canWake = Boolean(device.mac && device.wolEnabled);
+          const seen = online ? null : lastSeenLabel(device.lastSeen);
           return (
             <motion.div
               key={deviceKey(device)}
@@ -589,15 +594,21 @@ function DevicesPanel({
               <span className="relative flex size-10 shrink-0 items-center justify-center rounded-2xl bg-secondary/25">
                 <Monitor className="size-5" />
                 <span
-                  className={`absolute -right-0.5 -top-0.5 size-2.5 rounded-full border-2 border-card ${
-                    online ? "bg-accent" : "bg-muted-foreground/40"
+                  className={`absolute -right-0.5 -top-0.5 size-2.5 rounded-full border-2 border-card transition-colors ${
+                    online ? "bg-emerald-400" : "bg-muted-foreground/40"
                   }`}
                 />
               </span>
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-bold">{device.name}</p>
                 <p className="truncate text-[10px] text-muted-foreground">
-                  {online ? "Online" : canWake ? "Wybudź z telefonu" : "Offline"}
+                  {online
+                    ? "Online"
+                    : seen
+                      ? `Ostatnio widziano ${seen}`
+                      : canWake
+                        ? "Wybudź z telefonu"
+                        : "Offline"}
                 </p>
               </div>
               <button
@@ -680,7 +691,9 @@ function PowerSheet({
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
+  const [waking, setWaking] = useState(false);
   const canWake = Boolean(device.mac && device.wolEnabled);
+  const seen = online ? null : lastSeenLabel(device.lastSeen);
 
   // A dangerous action needs a second tap, but the confirmation quietly
   // expires so the sheet never gets stuck in a half-armed state.
@@ -690,12 +703,33 @@ function PowerSheet({
     return () => window.clearTimeout(timer);
   }, [confirming]);
 
+  // The computer takes a while to boot and announce itself. Keep a clear
+  // "waking" state until discovery sees it, then settle on Online.
+  useEffect(() => {
+    if (!waking) return;
+    if (online) {
+      setWaking(false);
+      setFailed(null);
+      setNotice("Komputer jest online.");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setWaking(false);
+      setFailed(
+        "Komputer jeszcze nie odpowiedział. Sprawdź, czy wybudzanie jest włączone.",
+      );
+    }, 45000);
+    return () => window.clearTimeout(timer);
+  }, [waking, online]);
+
   async function wake() {
     setPending(true);
     setFailed(null);
+    setNotice(null);
+    setWaking(false);
     try {
       await onWake();
-      setNotice("Wysłano pakiet wybudzający.");
+      setWaking(true);
     } catch {
       setFailed("Nie udało się wybudzić komputera.");
     } finally {
@@ -738,7 +772,20 @@ function PowerSheet({
           <div className="min-w-0">
             <p className="truncate text-sm font-bold">{device.name}</p>
             <p className="text-[11px] text-muted-foreground">
-              {online ? "Online" : canWake ? "Możesz go wybudzić" : "Offline"}
+              {waking && !online ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <Loader2 className="size-3 animate-spin" />
+                  Wybudzanie… oczekujemy na połączenie
+                </span>
+              ) : online ? (
+                "Online"
+              ) : seen ? (
+                `Ostatnio widziano ${seen}`
+              ) : canWake ? (
+                "Możesz go wybudzić"
+              ) : (
+                "Offline"
+              )}
             </p>
           </div>
           <button
@@ -762,15 +809,19 @@ function PowerSheet({
           <button
             type="button"
             onClick={() => void wake()}
-            disabled={!canWake || pending}
+            disabled={!canWake || pending || waking}
             className={`flex items-center gap-2 rounded-2xl px-4 py-3.5 text-xs font-bold disabled:opacity-35 ${
               canWake
                 ? "bg-accent text-accent-foreground"
                 : "bg-secondary/15 text-muted-foreground"
             }`}
           >
-            <Power className="size-4" />
-            Wybudź
+            {waking ? (
+              <Loader2 className="size-4 animate-spin" />
+            ) : (
+              <Power className="size-4" />
+            )}
+            {waking ? "Wybudzanie…" : "Wybudź"}
           </button>
           {POWER_ACTIONS.map((item) => {
             const Icon = item.icon;
@@ -918,15 +969,17 @@ function HomeScreen({
             />
           </div>
         )}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Logo className="size-9" />
-            <span className="text-lg font-bold tracking-tight">Bantrol</span>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <Logo className="size-9 shrink-0" />
+            <span className="min-w-0 truncate text-lg font-bold tracking-tight">
+              Bantrol
+            </span>
           </div>
           <ThemeToggle
             theme={theme}
             onChange={onThemeChange}
-            className="w-[148px]"
+            className="w-[132px] shrink-0"
           />
         </div>
 
@@ -1089,12 +1142,17 @@ function RemoteScreen({
   showKeyboard,
   draft,
   fullscreenOn,
+  privacy,
+  streamLevel,
   onDraftChange,
   onSendEnter,
   onToggleKeyboard,
   onDisconnect,
   onFullscreen,
   onPower,
+  onLock,
+  onExitModes,
+  onTogglePrivacy,
   onMove,
   onClick,
   onRightClick,
@@ -1111,17 +1169,22 @@ function RemoteScreen({
   showKeyboard: boolean;
   draft: string;
   fullscreenOn: boolean;
+  privacy: boolean;
+  streamLevel: number;
   onDraftChange: (value: string) => void;
   onSendEnter: () => void;
   onToggleKeyboard: () => void;
   onDisconnect: () => void;
   onFullscreen: () => void;
   onPower: () => void;
+  onLock: () => void;
+  onExitModes: () => void;
+  onTogglePrivacy: () => void;
   onMove: (x: number, y: number) => void;
   onClick: (x: number, y: number) => void;
   onRightClick: (x: number, y: number) => void;
   onScroll: (dx: number, dy: number) => void;
-  onKey: (key: string) => void;
+  onKey: (key: string, action?: "click" | "down" | "up") => void;
   frameSize: { width: number; height: number } | null;
   onFrameSize: (size: { width: number; height: number }) => void;
 }) {
@@ -1216,8 +1279,17 @@ function RemoteScreen({
     setPan(next);
   }
 
+  // Modifiers are held down around the key so shortcuts such as Alt+Tab and
+  // Ctrl+V behave exactly like on a physical keyboard.
+  function chord(modifiers: string[], key: string) {
+    for (const modifier of modifiers) onKey(modifier, "down");
+    onKey(key, "down");
+    onKey(key, "up");
+    for (const modifier of [...modifiers].reverse()) onKey(modifier, "up");
+  }
+
   function pointerDown(event: React.PointerEvent<HTMLDivElement>) {
-    if (!inputEnabled) return;
+    if (!inputEnabled || privacy) return;
     event.preventDefault();
     setSensitivityOpen(false);
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -1249,6 +1321,19 @@ function RemoteScreen({
       state.lastMidY = (first.y + second.y) / 2;
       state.startTime = now;
       state.moved = false;
+    } else if (pointers.current.size === 3) {
+      const points = Array.from(pointers.current.values());
+      const midX = points.reduce((sum, item) => sum + item.x, 0) / 3;
+      const midY = points.reduce((sum, item) => sum + item.y, 0) / 3;
+      state.startCount = 3;
+      state.mode = "none";
+      state.startX = midX;
+      state.startY = midY;
+      state.startDist = 0;
+      state.lastMidX = midX;
+      state.lastMidY = midY;
+      state.startTime = now;
+      state.moved = false;
     }
   }
 
@@ -1260,6 +1345,26 @@ function RemoteScreen({
     point.x = event.clientX;
     point.y = event.clientY;
     const state = gesture.current;
+
+    if (pointers.current.size >= 3) {
+      const points = Array.from(pointers.current.values());
+      const midX = points.reduce((sum, item) => sum + item.x, 0) / points.length;
+      const midY = points.reduce((sum, item) => sum + item.y, 0) / points.length;
+      const dx = midX - state.lastMidX;
+      const dy = midY - state.lastMidY;
+      state.lastMidX = midX;
+      state.lastMidY = midY;
+
+      // Three fingers pan the zoomed image, keeping two fingers free for
+      // smooth scrolling in every zoom level.
+      if (zoomRef.current > 1.02) {
+        panBy(dx, dy);
+        state.moved = true;
+      } else if (Math.hypot(midX - state.startX, midY - state.startY) > 10) {
+        state.moved = true;
+      }
+      return;
+    }
 
     if (pointers.current.size >= 2) {
       const [first, second] = Array.from(pointers.current.values());
@@ -1292,23 +1397,17 @@ function RemoteScreen({
       const dx = midX - state.lastMidX;
       const dy = midY - state.lastMidY;
 
-      if (zoomRef.current > 1.02) {
-        // Two-finger drag pans, but only while zoomed in.
-        panBy(dx, dy);
+      scrollAcc.current.x += dx;
+      scrollAcc.current.y += dy;
+      if (
+        Math.abs(scrollAcc.current.x) >= 8 ||
+        Math.abs(scrollAcc.current.y) >= 8
+      ) {
+        onScroll(-scrollAcc.current.x * 4, -scrollAcc.current.y * 4);
+        scrollAcc.current = { x: 0, y: 0 };
+      }
+      if (Math.hypot(midX - state.startX, midY - state.startY) > 10) {
         state.moved = true;
-      } else {
-        scrollAcc.current.x += dx;
-        scrollAcc.current.y += dy;
-        if (
-          Math.abs(scrollAcc.current.x) >= 8 ||
-          Math.abs(scrollAcc.current.y) >= 8
-        ) {
-          onScroll(-scrollAcc.current.x * 4, -scrollAcc.current.y * 4);
-          scrollAcc.current = { x: 0, y: 0 };
-        }
-        if (Math.hypot(midX - state.startX, midY - state.startY) > 10) {
-          state.moved = true;
-        }
       }
 
       state.lastMidX = midX;
@@ -1357,9 +1456,13 @@ function RemoteScreen({
     const duration = performance.now() - state.startTime;
 
     if (pointers.current.size === 0) {
-      if (!state.moved && duration < 300) {
+      if (!state.moved && duration < 320) {
         const at = cursorRef.current;
-        if (state.startCount >= 2) {
+        if (state.startCount >= 3) {
+          // Three-finger tap is a comfortable way out of the keyboard and
+          // fullscreen modes without aiming at a tiny edge button.
+          onExitModes();
+        } else if (state.startCount === 2) {
           onRightClick(at.x, at.y);
         } else {
           onClick(at.x, at.y);
@@ -1372,6 +1475,15 @@ function RemoteScreen({
     } else if (pointers.current.size === 1) {
       state.mode = "none";
       state.startDist = 0;
+    } else {
+      // Lifting one finger of a multi-finger gesture must not make the
+      // remaining fingers look like they jumped across the screen.
+      const points = Array.from(pointers.current.values());
+      state.lastMidX =
+        points.reduce((sum, item) => sum + item.x, 0) / points.length;
+      state.lastMidY =
+        points.reduce((sum, item) => sum + item.y, 0) / points.length;
+      scrollAcc.current = { x: 0, y: 0 };
     }
   }
 
@@ -1393,6 +1505,14 @@ function RemoteScreen({
     display.height / 2 +
     (cursor.y * display.height - display.height / 2) * zoom +
     pan.y;
+  const quickActions = [
+    { label: "Esc", run: () => onKey("escape"), needsInput: true },
+    { label: "Alt+Tab", run: () => chord(["alt"], "tab"), needsInput: true },
+    { label: "Win+D", run: () => chord(["meta"], "d"), needsInput: true },
+    { label: "Kopiuj", run: () => chord(["control"], "c"), needsInput: true },
+    { label: "Wklej", run: () => chord(["control"], "v"), needsInput: true },
+    { label: "Zablokuj", run: onLock, needsInput: false },
+  ];
 
   return (
     <motion.div
@@ -1410,7 +1530,11 @@ function RemoteScreen({
               {ready?.deviceName ?? computer?.name ?? "Komputer"}
             </p>
             <p className="text-[10px] text-[#98c1d9]">
-              {ready ? "Połączono" : "Łączymy…"}
+              {ready
+                ? streamLevel > 0
+                  ? "Oszczędny podgląd"
+                  : "Połączono"
+                : "Łączymy…"}
             </p>
           </div>
         </div>
@@ -1440,14 +1564,19 @@ function RemoteScreen({
           </button>
           <button
             type="button"
-            onClick={onFullscreen}
-            aria-label={fullscreenOn ? "Wyjdź z pełnego ekranu" : "Pełny ekran"}
-            className="flex size-9 items-center justify-center rounded-xl bg-[#181d26]/90 text-[#e0fbfc]"
+            onClick={onTogglePrivacy}
+            aria-label={privacy ? "Pokaż podgląd" : "Tryb prywatny"}
+            aria-pressed={privacy}
+            className={`flex size-9 items-center justify-center rounded-xl ${
+              privacy
+                ? "bg-[#ee6c4d] text-[#e0fbfc]"
+                : "bg-[#181d26]/90 text-[#e0fbfc]"
+            }`}
           >
-            {fullscreenOn ? (
-              <Minimize2 className="size-4" />
+            {privacy ? (
+              <Eye className="size-4" />
             ) : (
-              <Maximize2 className="size-4" />
+              <EyeOff className="size-4" />
             )}
           </button>
           <button
@@ -1516,7 +1645,9 @@ function RemoteScreen({
           }}
         >
           <div
-            className="h-full w-full"
+            className={`h-full w-full transition-[filter,opacity] ${
+              privacy ? "opacity-20 blur-2xl" : ""
+            }`}
             style={{
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               transformOrigin: "center",
@@ -1548,7 +1679,7 @@ function RemoteScreen({
             )}
           </div>
 
-          {!demo && frameUrl && inputEnabled && (
+          {!demo && frameUrl && inputEnabled && !privacy && (
             <span
               aria-hidden
               className="pointer-events-none absolute z-10 size-5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#ee6c4d] bg-[#e0fbfc]/25 shadow-[0_1px_6px_rgba(0,0,0,0.55)]"
@@ -1558,6 +1689,30 @@ function RemoteScreen({
             </span>
           )}
         </div>
+
+        {privacy && (
+          <div
+            onPointerDown={(event) => event.stopPropagation()}
+            onPointerMove={(event) => event.stopPropagation()}
+            onPointerUp={(event) => event.stopPropagation()}
+            className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[#10141b]/80 px-6 text-center backdrop-blur-sm"
+          >
+            <span className="flex size-12 items-center justify-center rounded-2xl bg-[#ee6c4d] text-[#e0fbfc]">
+              <EyeOff className="size-5" />
+            </span>
+            <p className="text-sm font-bold">Tryb prywatny</p>
+            <p className="text-[11px] text-[#98c1d9]">
+              Podgląd i sterowanie są wstrzymane.
+            </p>
+            <button
+              type="button"
+              onClick={onTogglePrivacy}
+              className="mt-2 rounded-2xl bg-[#181d26] px-5 py-2.5 text-xs font-bold text-[#e0fbfc]"
+            >
+              Pokaż podgląd
+            </button>
+          </div>
+        )}
 
         {zoom > 1.02 && (
           <span className="pointer-events-none absolute left-1/2 top-2 z-10 -translate-x-1/2 rounded-full bg-[#181d26]/85 px-3 py-1 text-[10px] font-bold text-[#98c1d9]">
@@ -1575,6 +1730,14 @@ function RemoteScreen({
             transition={{ type: "spring", stiffness: 320, damping: 32 }}
             className="absolute inset-x-0 bottom-0 z-30 rounded-t-3xl bg-[#181d26] p-4 safe-bottom"
           >
+            <button
+              type="button"
+              onClick={onToggleKeyboard}
+              aria-label="Ukryj klawiaturę"
+              className="mx-auto mb-3 flex h-8 w-28 items-center justify-center rounded-full bg-[#212833]"
+            >
+              <span className="h-1 w-10 rounded-full bg-[#98c1d9]" />
+            </button>
             <form
               onSubmit={(event) => {
                 event.preventDefault();
@@ -1629,33 +1792,60 @@ function RemoteScreen({
         )}
       </AnimatePresence>
 
+      {fullscreenOn && (
+        <div className="z-20 flex justify-center bg-[#10141b] px-3 pt-2">
+          <button
+            type="button"
+            onClick={onFullscreen}
+            className="flex items-center gap-2 rounded-full bg-[#181d26] px-5 py-2 text-[11px] font-bold text-[#e0fbfc]"
+          >
+            <Minimize2 className="size-4" />
+            Wyjdź z pełnego ekranu
+          </button>
+        </div>
+      )}
+
+      <div className="z-20 flex items-center gap-1.5 overflow-x-auto bg-[#10141b] px-3 pt-2">
+        {quickActions.map((item) => (
+          <button
+            key={item.label}
+            type="button"
+            onClick={item.run}
+            disabled={item.needsInput && (!inputEnabled || privacy)}
+            className="shrink-0 rounded-xl bg-[#212833] px-3 py-2 text-[11px] font-bold text-[#e0fbfc] transition-colors disabled:opacity-35"
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
       <div className="z-20 flex items-center justify-center gap-1.5 overflow-x-auto bg-[#10141b] px-3 pb-3 pt-2 safe-bottom">
         <ControlButton
           label="Klawiatura"
           active={showKeyboard}
           onClick={onToggleKeyboard}
-          disabled={!inputEnabled}
+          disabled={!inputEnabled || privacy}
         >
           <Keyboard className="size-5" />
         </ControlButton>
         <ControlButton
           label="Prawy przycisk"
           onClick={() => onRightClick(cursorRef.current.x, cursorRef.current.y)}
-          disabled={!inputEnabled}
+          disabled={!inputEnabled || privacy}
         >
           <MousePointerClick className="size-5" />
         </ControlButton>
         <ControlButton
           label="Przewiń w górę"
           onClick={() => onScroll(0, -160)}
-          disabled={!inputEnabled}
+          disabled={!inputEnabled || privacy}
         >
           <ArrowUp className="size-5" />
         </ControlButton>
         <ControlButton
           label="Przewiń w dół"
           onClick={() => onScroll(0, 160)}
-          disabled={!inputEnabled}
+          disabled={!inputEnabled || privacy}
         >
           <ArrowDown className="size-5" />
         </ControlButton>
@@ -1736,6 +1926,8 @@ export default function App() {
   const [showKeyboard, setShowKeyboard] = useState(false);
   const [draft, setDraft] = useState("");
   const [fullscreenOn, setFullscreenOn] = useState(false);
+  const [privacy, setPrivacy] = useState(false);
+  const [streamLevel, setStreamLevel] = useState(0);
   const [frameSize, setFrameSize] = useState<{
     width: number;
     height: number;
@@ -1761,6 +1953,8 @@ export default function App() {
   tabRef.current = tab;
   const keyboardRef = useRef(showKeyboard);
   keyboardRef.current = showKeyboard;
+  const privacyRef = useRef(privacy);
+  privacyRef.current = privacy;
   const backRef = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -1851,7 +2045,11 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (screen !== "pair" || tab !== "devices" || demo) return;
+    // Keep polling while a power sheet is open so a computer that wakes up is
+    // noticed even when the sheet was opened from the desktop tab.
+    if (screen !== "pair" || (tab !== "devices" && !powerSheet) || demo) {
+      return;
+    }
     let alive = true;
     const check = async () => {
       const found = await discoverComputers();
@@ -1863,7 +2061,7 @@ export default function App() {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [screen, tab, demo]);
+  }, [screen, tab, demo, powerSheet]);
 
   // A phone that was in the background may have missed a disconnect. Refresh
   // the online list and reconnect the remote session as soon as it is visible
@@ -1949,6 +2147,8 @@ export default function App() {
     setFrameSize(null);
     setReady(null);
     setDemo(false);
+    setPrivacy(false);
+    setStreamLevel(0);
     setScreen("connecting");
     draftRef.current = "";
     setDraft("");
@@ -1974,12 +2174,14 @@ export default function App() {
           setComputer(updated);
           computerRef.current = updated;
         }
+        setDevices(markDeviceSeen(key));
         setReady(infoReady);
         setInputEnabled(infoReady.inputEnabled);
         setOnlineKeys((current) => new Set(current).add(key));
         setScreen("remote");
       },
       onFrame: (url) => setFrameUrl(url),
+      onQuality: (level) => setStreamLevel(level),
       onError: (message) => {
         if (/kod parowania/i.test(message)) {
           // The computer no longer recognises this phone (for example after
@@ -2018,13 +2220,25 @@ export default function App() {
     setReady(null);
     setFrameUrl(null);
     setShowKeyboard(false);
+    setPrivacy(false);
+    setStreamLevel(0);
     setPowerSheet(null);
     setDraft("");
     draftRef.current = "";
   }
 
+  function exitModes() {
+    setShowKeyboard(false);
+    setPrivacy(false);
+    if (fullscreenOn) void fullscreen();
+  }
+
   function handleBack() {
     if (screenRef.current === "remote") {
+      if (privacyRef.current) {
+        setPrivacy(false);
+        return;
+      }
       if (keyboardRef.current) {
         setShowKeyboard(false);
         return;
@@ -2206,23 +2420,37 @@ export default function App() {
   }
 
   function move(x: number, y: number) {
+    if (privacyRef.current) return;
     connection.current.pointer("move", x, y);
   }
 
   function click(x: number, y: number) {
+    if (privacyRef.current) return;
     connection.current.pointer("click", x, y, "left");
   }
 
   function rightClick(x: number, y: number) {
+    if (privacyRef.current) return;
     connection.current.pointer("click", x, y, "right");
   }
 
   function scroll(dx: number, dy: number) {
+    if (privacyRef.current) return;
     connection.current.scroll(dx, dy);
+  }
+
+  function key(name: string, action: "click" | "down" | "up" = "click") {
+    if (privacyRef.current) return;
+    connection.current.key(name, action);
+  }
+
+  function lockComputer() {
+    connection.current.power("lock");
   }
 
   // Typing goes to the desktop as it happens, so no send button is needed.
   function updateDraft(value: string) {
+    if (privacyRef.current) return;
     const previous = draftRef.current;
     if (value.length > previous.length) {
       connection.current.text(value.slice(previous.length));
@@ -2273,6 +2501,8 @@ export default function App() {
 
   function demoMode() {
     setDemo(true);
+    setPrivacy(false);
+    setStreamLevel(0);
     setReady({
       deviceName: "BANTROL-STUDIO",
       inputEnabled: true,
@@ -2331,6 +2561,8 @@ export default function App() {
             showKeyboard={showKeyboard}
             draft={draft}
             fullscreenOn={fullscreenOn}
+            privacy={privacy}
+            streamLevel={streamLevel}
             onDraftChange={updateDraft}
             onSendEnter={() => {
               connection.current.key("enter");
@@ -2343,11 +2575,14 @@ export default function App() {
             onPower={() =>
               computer && setPowerSheet({ device: computer, online: true })
             }
+            onLock={lockComputer}
+            onExitModes={exitModes}
+            onTogglePrivacy={() => setPrivacy((value) => !value)}
             onMove={move}
             onClick={click}
             onRightClick={rightClick}
             onScroll={scroll}
-            onKey={(key) => connection.current.key(key)}
+            onKey={key}
             frameSize={frameSize}
             onFrameSize={setFrameSize}
           />
@@ -2368,7 +2603,9 @@ export default function App() {
         {powerSheet && (
           <PowerSheet
             device={powerSheet.device}
-            online={powerSheet.online}
+            online={
+              powerSheet.online || onlineKeys.has(deviceKey(powerSheet.device))
+            }
             onClose={() => setPowerSheet(null)}
             onWake={() => wake(powerSheet.device)}
             onPower={(action) => powerAction(powerSheet.device, action)}

@@ -9,6 +9,8 @@ export interface PairInfo {
   mac?: string;
   broadcast?: string;
   wolEnabled?: boolean;
+  /** When the computer last answered discovery, used for "last seen". */
+  lastSeen?: number;
 }
 
 export interface WolInfo {
@@ -179,17 +181,59 @@ export function clearDeviceCredentials(key: string): PairInfo[] {
  */
 export function syncDeviceAddresses(found: DiscoveredComputer[]): PairInfo[] {
   const devices = readDevices();
+  const now = Date.now();
   let changed = false;
   const next = devices.map((device) => {
     const matches = found.filter((item) => item.name === device.name);
     if (matches.length !== 1) return device;
     const match = matches[0];
-    if (match.host === device.host && match.port === device.port) return device;
+    const moved = match.host !== device.host || match.port !== device.port;
+    // Refresh "last seen" while the computer is reachable, but at most every
+    // 30 s so the eight-second discovery poll does not rewrite storage.
+    const stale = (device.lastSeen ?? 0) < now - 30_000;
+    if (!moved && !stale) return device;
     changed = true;
-    return { ...device, host: match.host, port: match.port };
+    return { ...device, host: match.host, port: match.port, lastSeen: now };
   });
   if (changed) writeDevices(next);
   return next;
+}
+
+/** Records that a computer is reachable right now, e.g. after a connection. */
+export function markDeviceSeen(key: string): PairInfo[] {
+  const now = Date.now();
+  const next = readDevices().map((item) =>
+    deviceKey(item) === key ? { ...item, lastSeen: now } : item,
+  );
+  writeDevices(next);
+  return next;
+}
+
+/**
+ * Short Polish description of when a computer was last reachable. The caller
+ * prefixes it with "Ostatnio widziano".
+ */
+export function lastSeenLabel(timestamp?: number): string | null {
+  if (!timestamp || !Number.isFinite(timestamp)) return null;
+  const now = Date.now();
+  const diff = Math.max(0, now - timestamp);
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 2) return "przed chwilą";
+  if (minutes < 60) return `${minutes} min temu`;
+
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const today = startOfToday.getTime();
+  if (timestamp >= today) return "dzisiaj";
+  if (timestamp >= today - 86_400_000) return "wczoraj";
+
+  const days = Math.floor((today - timestamp) / 86_400_000);
+  if (days < 7) return `${days} dni temu`;
+
+  return new Date(timestamp).toLocaleDateString("pl-PL", {
+    day: "numeric",
+    month: "short",
+  });
 }
 
 export function loadLastComputer(): PairInfo | null {
@@ -208,6 +252,7 @@ export function loadLastComputer(): PairInfo | null {
       mac: parsed.mac,
       broadcast: parsed.broadcast,
       wolEnabled: parsed.wolEnabled,
+      lastSeen: parsed.lastSeen,
     };
   } catch {
     return null;

@@ -1,4 +1,4 @@
-use crate::settings::{AppState, Settings};
+use crate::settings::{AppState, Settings, StreamTune};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -353,6 +353,31 @@ async fn handle_client_message(ctx: &Ctx, text: &str) {
         return;
     }
 
+    // The phone asks for a lighter stream when its Wi-Fi cannot keep up with
+    // the preview. This is deliberately independent of input permissions: the
+    // cursor must stay responsive even when the preview is reduced.
+    if message["type"].as_str() == Some("tune") {
+        let level = message["level"].as_u64().unwrap_or(0).min(2) as u8;
+        let settings = ctx.state.current_settings();
+        let tune = match level {
+            1 => Some(StreamTune {
+                width: settings.stream_width.min(1080),
+                fps: settings.stream_fps.min(10),
+                quality: settings.jpeg_quality.min(55),
+            }),
+            2 => Some(StreamTune {
+                width: settings.stream_width.min(840),
+                fps: settings.stream_fps.min(6),
+                quality: settings.jpeg_quality.min(40),
+            }),
+            _ => None,
+        };
+        if let Ok(mut slot) = ctx.state.stream_tune.write() {
+            *slot = tune;
+        }
+        return;
+    }
+
     let settings = ctx.state.current_settings();
     if !settings.input_enabled {
         return;
@@ -379,7 +404,8 @@ async fn handle_client_message(ctx: &Ctx, text: &str) {
         }
         Some("key") => {
             let key = message["key"].as_str().unwrap_or("").to_string();
-            let _ = tokio::task::spawn_blocking(move || run_key(&key)).await;
+            let action = message["action"].as_str().unwrap_or("click").to_string();
+            let _ = tokio::task::spawn_blocking(move || run_key(&key, &action)).await;
         }
         Some("text") => {
             let text = message["text"].as_str().unwrap_or("").chars().take(512).collect::<String>();
@@ -468,7 +494,7 @@ fn mouse_button(button: &str) -> Button {
     }
 }
 
-fn run_key(name: &str) -> Result<(), String> {
+fn run_key(name: &str, action: &str) -> Result<(), String> {
     let key = match name.to_lowercase().as_str() {
         "enter" | "return" => Key::Return,
         "backspace" => Key::Backspace,
@@ -497,8 +523,13 @@ fn run_key(name: &str) -> Result<(), String> {
         }
     };
     let mut engine = enigo()?;
+    let direction = match action {
+        "down" | "press" => Direction::Press,
+        "up" | "release" => Direction::Release,
+        _ => Direction::Click,
+    };
     engine
-        .key(key, Direction::Click)
+        .key(key, direction)
         .map_err(|error| error.to_string())
 }
 
@@ -521,8 +552,19 @@ fn spawn_capture_loop(state: Arc<AppState>, frames: broadcast::Sender<Arc<Vec<u8
             }
 
             let settings: Settings = state.current_settings();
-            let width = settings.stream_width;
-            let quality = settings.jpeg_quality;
+            let tune = state
+                .stream_tune
+                .read()
+                .map(|value| *value)
+                .unwrap_or(None);
+            let (width, fps, quality) = match tune {
+                Some(tune) => (
+                    tune.width.min(settings.stream_width),
+                    tune.fps.min(settings.stream_fps),
+                    tune.quality.min(settings.jpeg_quality),
+                ),
+                None => (settings.stream_width, settings.stream_fps, settings.jpeg_quality),
+            };
 
             match tokio::task::spawn_blocking(move || capture_frame(width, quality)).await {
                 Ok(Ok((jpeg, native_width, native_height))) => {
@@ -538,7 +580,7 @@ fn spawn_capture_loop(state: Arc<AppState>, frames: broadcast::Sender<Arc<Vec<u8
                 Err(_) => {}
             }
 
-            let fps = settings.stream_fps.clamp(1, 30);
+            let fps = fps.clamp(1, 30);
             tokio::time::sleep(Duration::from_millis(1000 / fps as u64)).await;
         }
     });
