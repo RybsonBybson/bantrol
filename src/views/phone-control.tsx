@@ -196,6 +196,7 @@ export function PhoneControlView({
   const [text, setText] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const frameRef = useRef<string | null>(null);
+  const imageRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -276,12 +277,17 @@ export function PhoneControlView({
 
   function tap(event: React.MouseEvent<HTMLDivElement>) {
     if (!deviceId || state?.screen !== "remote") return;
-    const rect = event.currentTarget.getBoundingClientRect();
+    // The desktop frame is letterboxed inside a phone-shaped frame, so the
+    // image rectangle (not the container) is the coordinate space.
+    const rect = (
+      imageRef.current ?? event.currentTarget
+    ).getBoundingClientRect();
     if (!rect.width || !rect.height) return;
+    const clamp = (value: number) => Math.min(1, Math.max(0, value));
     control({
       action: "tap",
-      x: (event.clientX - rect.left) / rect.width,
-      y: (event.clientY - rect.top) / rect.height,
+      x: clamp((event.clientX - rect.left) / rect.width),
+      y: clamp((event.clientY - rect.top) / rect.height),
     });
   }
 
@@ -399,6 +405,7 @@ export function PhoneControlView({
                   className="relative flex h-full w-full cursor-crosshair items-center justify-center bg-[#10141b]"
                 >
                   <img
+                    ref={imageRef}
                     src={frame}
                     alt="Podgląd komputera"
                     draggable={false}

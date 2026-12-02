@@ -2315,7 +2315,8 @@ export default function App() {
   // phone goes away.
   useEffect(() => {
     reportPhoneState();
-    if (screen !== "remote") return;
+    // Report even while idle on the pairing or devices tab, otherwise the
+    // desktop window would mark a connected phone as offline after a while.
     const timer = window.setInterval(reportPhoneState, 4000);
     return () => window.clearInterval(timer);
     // The state refs above make reportPhoneState read the latest values.

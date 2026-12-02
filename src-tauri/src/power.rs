@@ -6,6 +6,7 @@
 //! needs to send the Magic Packet to.
 
 use serde::Serialize;
+use serde_json::Value;
 use std::process::Command;
 
 #[cfg(target_os = "windows")]
@@ -206,7 +207,13 @@ fn detect_wol_windows() -> WolStatus {
     let caps_magic = caps.map(|value| value & 1 != 0).unwrap_or(false);
 
     // Drivers that only expose the option in the adapter's advanced settings.
-    let advanced = json["advanced"].as_array().cloned().unwrap_or_default();
+    // Windows PowerShell unwraps a one-item array into a plain object, so both
+    // shapes have to be accepted here.
+    let advanced: Vec<Value> = match &json["advanced"] {
+        Value::Array(items) => items.clone(),
+        Value::Object(_) => vec![json["advanced"].clone()],
+        _ => Vec::new(),
+    };
     let advanced_value = |keys: &[&str]| -> Option<i64> {
         advanced.iter().find_map(|entry| {
             let key = entry["key"].as_str()?.to_ascii_lowercase();
