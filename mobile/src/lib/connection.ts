@@ -22,6 +22,8 @@ export interface ConnectionHandlers {
   onClose: () => void;
   /** Reports the adaptive stream level: 0 = full, 1 = reduced, 2 = low. */
   onQuality?: (level: number) => void;
+  /** A command from the desktop control window. */
+  onControl?: (message: Record<string, unknown>) => void;
 }
 
 /**
@@ -161,6 +163,10 @@ export class RemoteConnection {
               broadcast?: string | null;
             };
           };
+          if (message.type === "control") {
+            handlers.onControl?.(message as Record<string, unknown>);
+            return;
+          }
           if (message.type === "ping") {
             this.send({ type: "pong" });
             return;
@@ -416,6 +422,23 @@ export class RemoteConnection {
   /** Asks the computer to sleep, shut down, restart, hibernate or lock. */
   power(action: PowerAction) {
     this.send({ type: "power", action });
+  }
+
+  /** Tells the desktop control window what this phone currently shows. */
+  reportState(state: Record<string, unknown>) {
+    this.send({ type: "phone_state", state });
+  }
+
+  /** Asks the desktop to stream its next physical display. */
+  switchMonitor() {
+    this.send({ type: "monitor" });
+  }
+
+  /** Opens a web address in the computer's default browser. */
+  openUrl(url: string) {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    this.send({ type: "open", url: trimmed });
   }
 
   close() {

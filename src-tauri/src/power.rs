@@ -74,8 +74,11 @@ $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-0
 $virtual = 'Virtual|VMware|Hyper-V|Loopback|TAP|Tunnel|VPN|WireGuard|Tailscale|ZeroTier|Bluetooth|WAN Miniport|Pseudo|Npcap|Kernel Debug'
 $routes = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric)
 $routeIndex = if ($routes.Count -gt 0) { $routes[0].InterfaceIndex } else { -1 }
-$all = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.MacAddress })
-$physical = @($all | Where-Object { $_.InterfaceDescription -notmatch $virtual -and $_.Name -notmatch $virtual })
+# `Get-NetAdapter -Physical` already excludes VPN/TAP/virtual switches. The
+# name filter is a second guard for drivers that still report as hardware.
+$all = @(Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' -and $_.MacAddress })
+$physical = @($all | Where-Object { $_.HardwareInterface -and $_.InterfaceDescription -notmatch $virtual -and $_.Name -notmatch $virtual })
+if ($physical.Count -eq 0) { $physical = @($all | Where-Object { $_.InterfaceDescription -notmatch $virtual -and $_.Name -notmatch $virtual }) }
 $adapter = $physical | Where-Object { $_.InterfaceIndex -eq $routeIndex } | Select-Object -First 1
 if (-not $adapter) { $adapter = $physical | Where-Object { $_.MediaType -match '802.3' } | Select-Object -First 1 }
 if (-not $adapter) { $adapter = $physical | Select-Object -First 1 }
@@ -101,6 +104,11 @@ if ($reg) {
 $fast = $null
 $fastKey = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
 if ($fastKey) { $fast = $fastKey.HiberbootEnabled }
+# Some drivers expose Wake-on-LAN only through the advanced properties, not
+# through Get-NetAdapterPowerManagement or the class registry key.
+$advanced = @(Get-NetAdapterAdvancedProperty -InterfaceDescription $adapter.InterfaceDescription |
+  Where-Object { $_.RegistryKeyword -match 'Wake|Wol|Magic|Pattern|Shutdown' } |
+  ForEach-Object { [pscustomobject]@{ key = $_.RegistryKeyword; value = $_.RegistryValue; display = $_.DisplayValue } })
 [pscustomobject]@{
   name = $adapter.Name
   description = $adapter.InterfaceDescription
@@ -116,6 +124,7 @@ if ($fastKey) { $fast = $fastKey.HiberbootEnabled }
   pattern = $pattern
   disable = $disable
   caps = $caps
+  advanced = $advanced
   fast = $fast
   adapters = @($physical | ForEach-Object { $_.Name })
 } | ConvertTo-Json -Compress
@@ -196,17 +205,36 @@ fn detect_wol_windows() -> WolStatus {
     let caps = as_int(&json["caps"]);
     let caps_magic = caps.map(|value| value & 1 != 0).unwrap_or(false);
 
+    // Drivers that only expose the option in the adapter's advanced settings.
+    let advanced = json["advanced"].as_array().cloned().unwrap_or_default();
+    let advanced_value = |keys: &[&str]| -> Option<i64> {
+        advanced.iter().find_map(|entry| {
+            let key = entry["key"].as_str()?.to_ascii_lowercase();
+            if keys.iter().any(|wanted| key == *wanted) {
+                as_int(&entry["value"])
+            } else {
+                None
+            }
+        })
+    };
+    let adv_magic = advanced_value(&[
+        "*wakeonmagicpacket",
+        "wakeonmagicpacket",
+        "enablewakeonmagicpacket",
+    ]);
+    let adv_s5 = advanced_value(&["s5wakeonlan", "*s5wakeonlan"]);
+
     // The adapter's power-management page is authoritative. When the driver
     // does not expose it (common on Wi-Fi), fall back to the registry values
     // Windows stores for the same checkbox. `*WakeOnMagicPacket` is a string
     // on some drivers, which is why `as_int` accepts both forms.
-    let explicit = magic.or(magic_plain).or(enable_magic);
+    let explicit = magic.or(magic_plain).or(enable_magic).or(adv_magic);
     let mut enabled = if pm.contains("disabled") {
         false
     } else if pm.contains("enabled") {
         true
     } else {
-        explicit.map(|value| value != 0).unwrap_or(false)
+        explicit.or(adv_s5).map(|value| value != 0).unwrap_or(false)
     };
     if disable.map(|value| value != 0).unwrap_or(false) {
         enabled = false;
@@ -214,7 +242,7 @@ fn detect_wol_windows() -> WolStatus {
 
     let reason = if disable.map(|value| value != 0).unwrap_or(false) {
         "disabled"
-    } else if explicit == Some(0) && !enabled {
+    } else if (explicit == Some(0) || adv_s5 == Some(0)) && !enabled {
         "driver-off"
     } else if !enabled {
         "not-enabled"
@@ -230,11 +258,13 @@ fn detect_wol_windows() -> WolStatus {
         _ => None,
     };
 
-    let fast_startup = as_int(&json["fast"]).map(|value| value != 0).unwrap_or(false);
+    let fast_startup = as_int(&json["fast"])
+        .map(|value| value != 0)
+        .unwrap_or(false);
 
     // Keep the capability flag out of `enabled`, but record it in `supported`
     // only as a hint: the checkbox still has to be on for a packet to wake it.
-    let supported = caps_magic || explicit.is_some() || pm.contains("enabled");
+    let supported = caps_magic || explicit.is_some() || adv_s5.is_some() || pm.contains("enabled");
 
     WolStatus {
         supported,
@@ -255,7 +285,18 @@ fn as_int(value: &serde_json::Value) -> Option<i64> {
     if let Some(number) = value.as_i64() {
         return Some(number);
     }
-    value.as_str()?.trim().parse::<i64>().ok()
+    if let Some(array) = value.as_array() {
+        return array.first().and_then(as_int);
+    }
+    if let Some(flag) = value.as_bool() {
+        return Some(i64::from(flag));
+    }
+    let text = value.as_str()?.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "enabled" | "on" | "true" | "włączone" | "wlaczone" => Some(1),
+        "disabled" | "off" | "false" | "wyłączone" | "wylaczone" => Some(0),
+        _ => text.parse::<i64>().ok(),
+    }
 }
 
 /// Turns an IP + prefix length into the subnet broadcast address.
@@ -334,6 +375,32 @@ mod tests {
             subnet_broadcast("10.2.1.164", 16).as_deref(),
             Some("10.2.255.255")
         );
+    }
+}
+
+/// Opens a web address in the system's default browser. Only http(s) links
+/// are accepted so a phone cannot launch arbitrary local paths.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Brak adresu.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("Dozwolone są tylko adresy http i https.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        run("rundll32.exe", &["url.dll,FileProtocolHandler", trimmed])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run("open", &[trimmed])
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        run("xdg-open", &[trimmed])
     }
 }
 

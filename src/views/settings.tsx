@@ -159,21 +159,27 @@ function wolLabel(wol: WolStatus) {
 
 /** One actionable sentence instead of technical driver details. */
 function wolHint(wol: WolStatus) {
-  if (!wol.supported) return "Brak aktywnej karty sieciowej.";
+  if (!wol.supported) {
+    return "Brak aktywnej, fizycznej karty sieciowej.";
+  }
+  const adapter = wol.adapter ? ` „${wol.adapter}”` : "";
   if (!wol.enabled) {
     if (wol.reason === "disabled") {
-      return "Wybudzanie jest wyłączone w systemie.";
+      return "System blokuje wybudzanie tej karty.";
     }
-    return "Włącz wybudzanie w ustawieniach karty sieciowej.";
+    if (wol.reason === "driver-off") {
+      return `Włącz „Magic Packet” w zaawansowanych ustawieniach karty${adapter}.`;
+    }
+    return `Włącz wybudzanie w ustawieniach karty${adapter}.`;
   }
   if (wol.fastStartup) {
-    return "Wyłącz szybkie uruchamianie, aby budzić po wyłączeniu.";
+    return "Działa po uśpieniu. Po wyłączeniu przeszkadza szybkie uruchamianie.";
   }
   if (wol.kind === "wifi") {
-    return "Wi-Fi: budzenie może wymagać kabla sieciowego.";
+    return "Wi-Fi: budzenie po pełnym wyłączeniu może nie działać.";
   }
   return wol.adapter
-    ? `Gotowe przez kartę ${wol.adapter}.`
+    ? `Gotowe przez kartę${adapter}.`
     : "Telefon może wybudzić ten komputer.";
 }
 

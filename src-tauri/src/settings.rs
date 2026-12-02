@@ -1,10 +1,12 @@
 use crate::power::WolStatus;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// User-facing configuration, persisted as JSON in the app config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +149,16 @@ pub struct AppState {
     pub frame_tx: RwLock<Option<broadcast::Sender<Arc<Vec<u8>>>>>,
     /// Temporary stream settings requested by a phone on a weak Wi-Fi link.
     pub stream_tune: RwLock<Option<StreamTune>>,
+    /// Which display the capture loop streams, cycled from the phone.
+    pub screen_index: AtomicUsize,
+    /// The newest desktop frame, kept for the phone-preview window.
+    pub latest_frame: RwLock<Option<Arc<Vec<u8>>>>,
+    /// Live link to each connected phone, used by the control window.
+    pub phone_links: Mutex<HashMap<String, mpsc::UnboundedSender<String>>>,
+    /// The screen each phone currently shows, as reported by the phone.
+    pub phone_states: RwLock<HashMap<String, Value>>,
+    /// Maps a control-window label to the phone it controls.
+    pub controllers: Mutex<HashMap<String, String>>,
     /// Wake-on-LAN state of this computer's active adapter.
     pub wol: RwLock<WolStatus>,
 }
@@ -171,6 +183,11 @@ impl AppState {
             shutdown: Mutex::new(None),
             frame_tx: RwLock::new(None),
             stream_tune: RwLock::new(None),
+            screen_index: AtomicUsize::new(0),
+            latest_frame: RwLock::new(None),
+            phone_links: Mutex::new(HashMap::new()),
+            phone_states: RwLock::new(HashMap::new()),
+            controllers: Mutex::new(HashMap::new()),
             wol: RwLock::new(WolStatus::default()),
         }
     }
@@ -189,7 +206,10 @@ impl AppState {
     }
 
     pub fn current_settings(&self) -> Settings {
-        self.settings.read().map(|value| value.clone()).unwrap_or_default()
+        self.settings
+            .read()
+            .map(|value| value.clone())
+            .unwrap_or_default()
     }
 
     pub fn replace_settings(&self, next: Settings) -> Result<(), String> {
@@ -250,6 +270,53 @@ impl AppState {
         if let Ok(mut devices) = self.devices.write() {
             devices.clear();
         }
+    }
+
+    /// Registers the live socket of a connected phone so the desktop control
+    /// window can send it navigation commands.
+    pub fn register_phone(&self, id: &str, sender: mpsc::UnboundedSender<String>) {
+        if let Ok(mut links) = self.phone_links.lock() {
+            links.insert(id.to_string(), sender);
+        }
+    }
+
+    pub fn unregister_phone(&self, id: &str) {
+        if let Ok(mut links) = self.phone_links.lock() {
+            links.remove(id);
+        }
+        if let Ok(mut states) = self.phone_states.write() {
+            states.remove(id);
+        }
+    }
+
+    /// Sends one JSON control message to a connected phone.
+    pub fn send_phone(&self, id: &str, message: String) -> Result<(), String> {
+        let links = self
+            .phone_links
+            .lock()
+            .map_err(|_| "Nie można odczytać stanu połączenia.".to_string())?;
+        let sender = links
+            .get(id)
+            .ok_or_else(|| "Telefon nie jest teraz połączony.".to_string())?;
+        sender
+            .send(message)
+            .map_err(|_| "Telefon nie jest teraz połączony.".to_string())
+    }
+
+    pub fn set_phone_state(&self, id: &str, mut state: Value) {
+        if let Some(object) = state.as_object_mut() {
+            object.insert("updatedAt".to_string(), Value::from(now_secs()));
+        }
+        if let Ok(mut states) = self.phone_states.write() {
+            states.insert(id.to_string(), state);
+        }
+    }
+
+    pub fn phone_state(&self, id: &str) -> Option<Value> {
+        self.phone_states
+            .read()
+            .ok()
+            .and_then(|states| states.get(id).cloned())
     }
 
     /// True when the given phone is allowed to connect with a saved token.

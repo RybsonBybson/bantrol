@@ -28,6 +28,7 @@ import {
   ScanLine,
   SlidersHorizontal,
   Snowflake,
+  Timer,
   Trash2,
   WifiOff,
   X,
@@ -1158,6 +1159,11 @@ function RemoteScreen({
   onRightClick,
   onScroll,
   onKey,
+  onText,
+  onOpenUrl,
+  onMonitor,
+  sleepLeft,
+  onSleepTimer,
   frameSize,
   onFrameSize,
 }: {
@@ -1185,6 +1191,11 @@ function RemoteScreen({
   onRightClick: (x: number, y: number) => void;
   onScroll: (dx: number, dy: number) => void;
   onKey: (key: string, action?: "click" | "down" | "up") => void;
+  onText: (value: string) => void;
+  onOpenUrl: (url: string) => void;
+  onMonitor: () => void;
+  sleepLeft: number | null;
+  onSleepTimer: (minutes: number | null) => void;
   frameSize: { width: number; height: number } | null;
   onFrameSize: (size: { width: number; height: number }) => void;
 }) {
@@ -1212,6 +1223,42 @@ function RemoteScreen({
   const sensitivityRef = useRef(sensitivity);
   sensitivityRef.current = sensitivity;
   const [sensitivityOpen, setSensitivityOpen] = useState(false);
+  const [timerOpen, setTimerOpen] = useState(false);
+  const [pulse, setPulse] = useState<{
+    left: number;
+    top: number;
+    id: number;
+  } | null>(null);
+
+  // A short vibration and a ring at the cursor make a tap feel deliberate
+  // without covering the preview.
+  function tapFeedback(x: number, y: number) {
+    try {
+      navigator.vibrate?.(8);
+    } catch {
+      // Vibration is optional.
+    }
+    const size = displayRef.current;
+    const currentZoom = zoomRef.current;
+    const currentPan = panRef.current;
+    setPulse({
+      left:
+        size.width / 2 +
+        (x * size.width - size.width / 2) * currentZoom +
+        currentPan.x,
+      top:
+        size.height / 2 +
+        (y * size.height - size.height / 2) * currentZoom +
+        currentPan.y,
+      id: Date.now(),
+    });
+  }
+
+  useEffect(() => {
+    if (!pulse) return;
+    const timer = window.setTimeout(() => setPulse(null), 420);
+    return () => window.clearTimeout(timer);
+  }, [pulse]);
 
   const pointers = useRef(new Map<number, Point>());
   const gesture = useRef({
@@ -1461,10 +1508,17 @@ function RemoteScreen({
         if (state.startCount >= 3) {
           // Three-finger tap is a comfortable way out of the keyboard and
           // fullscreen modes without aiming at a tiny edge button.
+          try {
+            navigator.vibrate?.(14);
+          } catch {
+            // Vibration is optional.
+          }
           onExitModes();
         } else if (state.startCount === 2) {
+          tapFeedback(at.x, at.y);
           onRightClick(at.x, at.y);
         } else {
+          tapFeedback(at.x, at.y);
           onClick(at.x, at.y);
         }
       }
@@ -1510,9 +1564,54 @@ function RemoteScreen({
     { label: "Alt+Tab", run: () => chord(["alt"], "tab"), needsInput: true },
     { label: "Win+D", run: () => chord(["meta"], "d"), needsInput: true },
     { label: "Kopiuj", run: () => chord(["control"], "c"), needsInput: true },
-    { label: "Wklej", run: () => chord(["control"], "v"), needsInput: true },
+    {
+      label: "Wklej",
+      // Shared clipboard: send the phone's text instead of the computer's
+      // clipboard, which the phone cannot see.
+      run: () => {
+        void navigator.clipboard
+          ?.readText()
+          .then((value) => {
+            if (value) onText(value);
+            else chord(["control"], "v");
+          })
+          .catch(() => chord(["control"], "v"));
+      },
+      needsInput: true,
+    },
+    {
+      label: "URL",
+      run: () => {
+        const url = window.prompt("Otwórz na komputerze:", "https://");
+        if (url) onOpenUrl(url);
+      },
+      needsInput: false,
+    },
+    { label: "Play", run: () => onKey("mediaplaypause"), needsInput: true },
+    { label: "Głośniej", run: () => onKey("volumeup"), needsInput: true },
+    { label: "Ciszej", run: () => onKey("volumedown"), needsInput: true },
+    { label: "Wycisz", run: () => onKey("volumemute"), needsInput: true },
+    { label: "Monitor", run: onMonitor, needsInput: false },
     { label: "Zablokuj", run: onLock, needsInput: false },
   ];
+
+  // The same shortcut strip is reused inside the typing panel, so media and
+  // clipboard keys stay one tap away while the keyboard is open.
+  const quickActionStrip = (
+    <div className="flex items-center gap-1.5 overflow-x-auto">
+      {quickActions.map((item) => (
+        <button
+          key={item.label}
+          type="button"
+          onClick={item.run}
+          disabled={item.needsInput && (!inputEnabled || privacy)}
+          className="shrink-0 rounded-xl bg-[#212833] px-3 py-2 text-[11px] font-bold text-[#e0fbfc] transition-colors disabled:opacity-35"
+        >
+          {item.label}
+        </button>
+      ))}
+    </div>
+  );
 
   return (
     <motion.div
@@ -1688,6 +1787,21 @@ function RemoteScreen({
               <span className="absolute left-1/2 top-1/2 size-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#ee6c4d]" />
             </span>
           )}
+
+          <AnimatePresence>
+            {pulse && !privacy && (
+              <motion.span
+                key={pulse.id}
+                aria-hidden
+                initial={{ opacity: 0.85, scale: 0.5 }}
+                animate={{ opacity: 0, scale: 2.2 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.4, ease: "easeOut" }}
+                className="pointer-events-none absolute z-10 size-6 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#ee6c4d]"
+                style={{ left: pulse.left, top: pulse.top }}
+              />
+            )}
+          </AnimatePresence>
         </div>
 
         {privacy && (
@@ -1768,6 +1882,7 @@ function RemoteScreen({
                 <X className="size-4" />
               </button>
             </form>
+            <div className="mt-2">{quickActionStrip}</div>
             <div className="mt-2 flex flex-wrap gap-1.5">
               {[
                 { label: "Backspace", key: "backspace" },
@@ -1805,19 +1920,56 @@ function RemoteScreen({
         </div>
       )}
 
-      <div className="z-20 flex items-center gap-1.5 overflow-x-auto bg-[#10141b] px-3 pt-2">
-        {quickActions.map((item) => (
-          <button
-            key={item.label}
-            type="button"
-            onClick={item.run}
-            disabled={item.needsInput && (!inputEnabled || privacy)}
-            className="shrink-0 rounded-xl bg-[#212833] px-3 py-2 text-[11px] font-bold text-[#e0fbfc] transition-colors disabled:opacity-35"
+      {!showKeyboard && (
+        <div className="z-20 bg-[#10141b] px-3 pt-2">{quickActionStrip}</div>
+      )}
+
+      <AnimatePresence>
+        {timerOpen && (
+          <motion.div
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            className="z-20 mx-3 mb-1 rounded-2xl bg-[#181d26] p-3"
           >
-            {item.label}
-          </button>
-        ))}
-      </div>
+            <div className="flex items-center justify-between gap-3 text-[11px] font-bold text-[#98c1d9]">
+              <span>Wyłącz komputer po…</span>
+              <span className="text-[#e0fbfc]">
+                {sleepLeft !== null
+                  ? `${Math.floor(sleepLeft / 60)}:${String(
+                      sleepLeft % 60,
+                    ).padStart(2, "0")}`
+                  : "Wyłączone"}
+              </span>
+            </div>
+            <div className="mt-2 flex items-center gap-1.5">
+              {[15, 30, 60].map((minutes) => (
+                <button
+                  key={minutes}
+                  type="button"
+                  onClick={() => {
+                    onSleepTimer(minutes);
+                    setTimerOpen(false);
+                  }}
+                  className="flex-1 rounded-xl bg-[#212833] px-2 py-2 text-xs font-bold text-[#e0fbfc]"
+                >
+                  {minutes} min
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  onSleepTimer(null);
+                  setTimerOpen(false);
+                }}
+                className="rounded-xl bg-[#ee6c4d] px-3 py-2 text-xs font-bold text-[#e0fbfc]"
+              >
+                Stop
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       <div className="z-20 flex items-center justify-center gap-1.5 overflow-x-auto bg-[#10141b] px-3 pb-3 pt-2 safe-bottom">
         <ControlButton
@@ -1850,6 +2002,13 @@ function RemoteScreen({
           <ArrowDown className="size-5" />
         </ControlButton>
         <div className="mx-1 h-7 w-px shrink-0 bg-[#2a323f]" />
+        <ControlButton
+          label="Sleep Timer"
+          active={sleepLeft !== null || timerOpen}
+          onClick={() => setTimerOpen((value) => !value)}
+        >
+          <Timer className="size-5" />
+        </ControlButton>
         <ControlButton label="Zasilanie" onClick={onPower}>
           <Power className="size-5" />
         </ControlButton>
@@ -1928,6 +2087,8 @@ export default function App() {
   const [fullscreenOn, setFullscreenOn] = useState(false);
   const [privacy, setPrivacy] = useState(false);
   const [streamLevel, setStreamLevel] = useState(0);
+  const [sleepAt, setSleepAt] = useState<number | null>(null);
+  const [sleepLeft, setSleepLeft] = useState<number | null>(null);
   const [frameSize, setFrameSize] = useState<{
     width: number;
     height: number;
@@ -1955,7 +2116,36 @@ export default function App() {
   keyboardRef.current = showKeyboard;
   const privacyRef = useRef(privacy);
   privacyRef.current = privacy;
+  const devicesRef = useRef(devices);
+  devicesRef.current = devices;
+  const onlineKeysRef = useRef(onlineKeys);
+  onlineKeysRef.current = onlineKeys;
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
+  const inputEnabledRef = useRef(inputEnabled);
+  inputEnabledRef.current = inputEnabled;
   const backRef = useRef<() => void>(() => {});
+
+  /**
+   * Publishes this phone's current screen so the desktop control window can
+   * mirror it. Sent on every change and periodically so the window can show a
+   * reliable online/offline state.
+   */
+  function reportPhoneState() {
+    if (!connection.current.connected) return;
+    connection.current.reportState({
+      screen: screenRef.current,
+      tab: tabRef.current,
+      keyboard: keyboardRef.current,
+      inputEnabled: inputEnabledRef.current,
+      name,
+      online: true,
+      devices: devicesRef.current.map((item) => ({
+        name: item.name,
+        online: onlineKeysRef.current.has(deviceKey(item)),
+      })),
+    });
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -2093,6 +2283,44 @@ export default function App() {
     };
   }, []);
 
+  // Sleep Timer: a local countdown that puts the computer to sleep when it
+  // ends, using the live session when available and a short connection
+  // otherwise.
+  useEffect(() => {
+    if (!sleepAt) {
+      setSleepLeft(null);
+      return;
+    }
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((sleepAt - Date.now()) / 1000));
+      setSleepLeft(left);
+      if (left > 0) return;
+      setSleepAt(null);
+      const target = computerRef.current;
+      if (screenRef.current === "remote" && connection.current.connected) {
+        connection.current.power("sleep");
+      } else if (target) {
+        void sendPowerAction(target, name, "sleep").catch(() => {
+          // The computer may already be offline; the countdown is done.
+        });
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [sleepAt, name]);
+
+  // Keep the desktop's phone-preview window in sync: immediately on every UI
+  // change and every few seconds while connected, so it can tell when the
+  // phone goes away.
+  useEffect(() => {
+    reportPhoneState();
+    if (screen !== "remote") return;
+    const timer = window.setInterval(reportPhoneState, 4000);
+    return () => window.clearInterval(timer);
+    // The state refs above make reportPhoneState read the latest values.
+  }, [screen, tab, showKeyboard, devices, onlineKeys, inputEnabled, ready]);
+
   // The six-digit code connects on its own as soon as the last digit arrives.
   useEffect(() => {
     if (screen !== "pair" || tab !== "pair") return;
@@ -2182,6 +2410,43 @@ export default function App() {
       },
       onFrame: (url) => setFrameUrl(url),
       onQuality: (level) => setStreamLevel(level),
+      onControl: (message) => {
+        const action = String(message.action ?? "");
+        if (action === "tab") {
+          const value = message.value === "devices" ? "devices" : "pair";
+          if (screenRef.current !== "pair") disconnect();
+          setTab(value);
+          return;
+        }
+        if (action === "keyboard") {
+          if (screenRef.current === "remote") {
+            setShowKeyboard((value) => !value);
+          }
+          return;
+        }
+        if (action === "back") {
+          backRef.current();
+          return;
+        }
+        if (action === "text") {
+          const value = String(message.text ?? "");
+          if (value && screenRef.current === "remote") {
+            connection.current.text(value);
+          }
+          return;
+        }
+        if (action === "tap" && screenRef.current === "remote") {
+          const x = Number(message.x);
+          const y = Number(message.y);
+          if (Number.isFinite(x) && Number.isFinite(y)) {
+            connection.current.pointer(
+              "click",
+              Math.min(1, Math.max(0, x)),
+              Math.min(1, Math.max(0, y)),
+            );
+          }
+        }
+      },
       onError: (message) => {
         if (/kod parowania/i.test(message)) {
           // The computer no longer recognises this phone (for example after
@@ -2583,6 +2848,13 @@ export default function App() {
             onRightClick={rightClick}
             onScroll={scroll}
             onKey={key}
+            onText={(value) => connection.current.text(value)}
+            onOpenUrl={(url) => connection.current.openUrl(url)}
+            onMonitor={() => connection.current.switchMonitor()}
+            sleepLeft={sleepLeft}
+            onSleepTimer={(minutes) =>
+              setSleepAt(minutes ? Date.now() + minutes * 60_000 : null)
+            }
             frameSize={frameSize}
             onFrameSize={setFrameSize}
           />

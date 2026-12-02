@@ -1,9 +1,9 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { MonitorSmartphone, Smartphone, Trash2, X } from "lucide-react";
+import { MonitorSmartphone, Play, Smartphone, Trash2, X } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Card, CardTitle } from "@/components/ui/card";
-import type { ServerStatus } from "@/lib/tauri";
+import type { SavedDevice, ServerStatus } from "@/lib/tauri";
 
 function lastSeenLabel(value: number) {
   if (!value) return "Nowy";
@@ -16,10 +16,12 @@ function lastSeenLabel(value: number) {
 
 export function PhonesView({
   status,
+  onOpen,
   onForget,
   onClear,
 }: {
   status: ServerStatus | null;
+  onOpen: (device: SavedDevice) => void;
   onForget: (id: string) => void;
   onClear: () => void;
 }) {
@@ -90,6 +92,15 @@ export function PhonesView({
                       {device.connected ? "Online" : lastSeenLabel(device.lastSeen)}
                     </p>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onOpen(device)}
+                    className="flex shrink-0 items-center gap-1.5 rounded-xl bg-primary px-3 py-2 text-xs font-bold text-primary-foreground transition-opacity hover:opacity-90"
+                  >
+                    <Play className="size-3.5" />
+                    Steruj
+                  </button>
 
                   <button
                     type="button"

@@ -8,17 +8,17 @@ mod settings;
 #[cfg(desktop)]
 use std::path::PathBuf;
 #[cfg(desktop)]
-use std::sync::atomic::Ordering;
-#[cfg(desktop)]
 use std::sync::Arc;
+#[cfg(desktop)]
+use std::sync::atomic::Ordering;
 
 #[cfg(desktop)]
 use settings::{AppState, ServerStatus, Settings};
 #[cfg(desktop)]
 use tauri::{
+    AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
 };
 #[cfg(desktop)]
 use tauri_plugin_autostart::MacosLauncher;
@@ -169,6 +169,119 @@ fn close_window(app: AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.close();
     }
+}
+
+/// Opens a small borderless window that mirrors one connected phone and lets
+/// the user drive its screens from the computer.
+#[cfg(desktop)]
+#[tauri::command]
+fn open_phone_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Result<(), String> {
+    let safe = device_id
+        .chars()
+        .filter(|character| {
+            character.is_ascii_alphanumeric() || *character == '-' || *character == '_'
+        })
+        .take(48)
+        .collect::<String>();
+    let label = format!("phone-{}", if safe.is_empty() { "device" } else { &safe });
+
+    if let Ok(mut controllers) = state.controllers.lock() {
+        controllers.insert(label.clone(), device_id.clone());
+    }
+
+    if let Some(window) = app.get_webview_window(&label) {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+
+    // The device id is injected before the bundle runs, so the window renders
+    // the phone view on the very first frame instead of an empty shell.
+    let script = format!(
+        "window.__BANTROL_PHONE__ = {};",
+        serde_json::Value::String(device_id.clone())
+    );
+
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+        .initialization_script(script)
+        .title("Bantrol - telefon")
+        .inner_size(420.0, 820.0)
+        .min_inner_size(360.0, 620.0)
+        .decorations(false)
+        // A borderless window with the native shadow enabled can render a
+        // white WebView2 surface on Windows. A solid background colour keeps
+        // the first frame dark and shadowless until React paints.
+        .shadow(false)
+        .background_color(tauri::window::Color(24, 29, 38, 255))
+        .center()
+        .build()
+        .map(|window| {
+            let _ = window.show();
+            let _ = window.set_focus();
+        })
+        .map_err(|error| error.to_string())
+}
+
+/// Tells a control window which phone it belongs to.
+#[cfg(desktop)]
+#[tauri::command]
+fn get_controller_device(state: State<'_, Arc<AppState>>, label: String) -> Option<String> {
+    state
+        .controllers
+        .lock()
+        .ok()
+        .and_then(|controllers| controllers.get(&label).cloned())
+}
+
+/// Sends one control message from the desktop to a connected phone.
+#[cfg(desktop)]
+#[tauri::command]
+fn send_phone_control(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+    message: serde_json::Value,
+) -> Result<(), String> {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "type".to_string(),
+        serde_json::Value::String("control".to_string()),
+    );
+    if let Some(fields) = message.as_object() {
+        payload.extend(fields.clone());
+    }
+    state.send_phone(&device_id, serde_json::Value::Object(payload).to_string())
+}
+
+/// The latest state reported by the phone (screen, tab, keyboard...).
+#[cfg(desktop)]
+#[tauri::command]
+fn get_phone_state(
+    state: State<'_, Arc<AppState>>,
+    device_id: String,
+) -> Option<serde_json::Value> {
+    state.phone_state(&device_id)
+}
+
+/// The latest desktop frame, shown inside the phone-control window.
+#[cfg(desktop)]
+#[tauri::command]
+fn get_latest_frame(state: State<'_, Arc<AppState>>) -> Option<String> {
+    use base64::Engine as _;
+
+    let frame = state
+        .latest_frame
+        .read()
+        .ok()
+        .and_then(|frame| frame.clone())?;
+    Some(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(frame.as_slice())
+    ))
 }
 
 /// The webview is a normal app window, never a browser: no devtools and no
@@ -328,7 +441,8 @@ pub fn run() {
     let builder = builder
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                // Only the main window may hide to the tray.
+                // Only the main window may hide to the tray; control windows
+                // always close normally.
                 if window.label() != "main" {
                     return;
                 }
@@ -336,6 +450,14 @@ pub fn run() {
                 if state.current_settings().run_in_background {
                     api.prevent_close();
                     let _ = window.hide();
+                }
+            }
+            WindowEvent::Destroyed => {
+                if window.label().starts_with("phone-") {
+                    let state = window.app_handle().state::<Arc<AppState>>();
+                    if let Ok(mut controllers) = state.controllers.lock() {
+                        controllers.remove(window.label());
+                    }
                 }
             }
             _ => {}
@@ -356,7 +478,12 @@ pub fn run() {
             start_dragging,
             minimize_window,
             toggle_maximize,
-            close_window
+            close_window,
+            open_phone_window,
+            get_controller_device,
+            send_phone_control,
+            get_phone_state,
+            get_latest_frame
         ]);
 
     builder
